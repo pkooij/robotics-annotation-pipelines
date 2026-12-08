@@ -1,4 +1,4 @@
-# 🤖 Robotics Annotation Pipelines — Multi-View Metric Depth & Steerable Subtasks
+# Robotics Annotation Pipelines — Multi-View Metric Depth & Steerable Subtasks
 
 Production-ready, modular annotation pipelines turning raw multi-camera robot manipulation episodes into **LeRobot v3** supervision:
 
@@ -7,7 +7,7 @@ Production-ready, modular annotation pipelines turning raw multi-camera robot ma
 
 ---
 
-## 🎨 End-to-End Architecture: Exact Inputs → Pipelines → Exact Outputs
+## End-to-End Architecture: Exact Inputs → Pipelines → Exact Outputs
 
 ```mermaid
 flowchart LR
