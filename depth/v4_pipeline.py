@@ -1,4 +1,4 @@
-"""FineRobotics V4 Robust, True-GT-Verified Multi-View Metric Depth Pipeline Library.
+"""V4 Robust, True-GT-Verified Multi-View Metric Depth Pipeline Library.
 
 Principled, generalizable upgrades over V3 motivated directly by real hardware RGB-D GT
 (2026-challenge-demos ZED+RealSense + NYU Depth v2 Kinect) and 44-family r4r evaluation:

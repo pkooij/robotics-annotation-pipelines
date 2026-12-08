@@ -1,4 +1,4 @@
-"""FineRobotics V3 High-Speed, High-Accuracy Multi-View Metric Depth Pipeline Library.
+"""V3 High-Speed, High-Accuracy Multi-View Metric Depth Pipeline Library.
 
 Implements principled, generalizable 3D geometry & computer vision upgrades for Hillclimb Rounds 1-6:
   - Round 1: Scale-equivariant Inverse-Depth parameterization D' = (s * D) / (1 + beta * D) vs Linear s*D + b

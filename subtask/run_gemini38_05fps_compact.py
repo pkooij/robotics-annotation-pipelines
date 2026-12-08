@@ -11,7 +11,7 @@ Produces ALL 7 LeRobot v3 Steerable Supervision Layers per Episode:
   6. `vqa_items`           : 2 verified LeRobot StagingValidator VQA items (spatial/attribute/count)
   7. `grounded_points` & `traces`: Pixel-accurate FK contact-anchored 2D VLM points + 2D/3D EE traces ($0 CPU)
 
-Designed for `hopper-cpu` (video decode + r4r FK kinematics + Parquet export) + Direct Google Gemini API
+Designed for CPU workers (video decode + r4r FK kinematics + Parquet export) + Direct Google Gemini API
 (Flex/Batch 50% off + Explicit Context Caching 90% off). Set `GEMINI_API_KEY` in environment.
 """
 

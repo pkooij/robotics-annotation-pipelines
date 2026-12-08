@@ -1,6 +1,6 @@
 """Core r4r Multi-View Geometry, Pose-Only Multi-View Depth Bundling, and Metric Evaluation Library.
 
-Strictly adheres to FineRobotics r4r camera conventions:
+Strictly adheres to Robotics r4r camera conventions:
   - cam_<name>_pose       : [tx, ty, tz, qx, qy, qz, qw] = episode_from_camera (OpenCV c2w: +X right, +Y down, +Z forward)
   - cam_<name>_intrinsics : [fx, fy, cx, cy] in source video pixel coordinates
   - ee_<arm>_pose         : [tx, ty, tz, qx, qy, qz, qw] = robot end-effector pose in the same metric episode frame
@@ -337,7 +337,7 @@ def align_hybrid_mv_fk(
       - Set `fk_weight > 0.0` for Hybrid MV-Pose + Robust FK Grounding (our flagship pipeline!).
 
     Also computes `calib_qa_ratio = s_FK / s_MV` comparing independent robot-kinematic scale vs
-    camera-baseline triangulation scale, giving FineRobotics an automatic hand-eye calibration QA score!
+    camera-baseline triangulation scale, giving Robotics an automatic hand-eye calibration QA score!
     """
     from scipy.optimize import minimize
 

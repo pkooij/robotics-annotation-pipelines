@@ -13,7 +13,7 @@ Measured End-to-End Speed (10 x 1-min videos @ 5fps = 8,700 views on NVIDIA H200
   - 100.4 views/sec GPU compute (6.93x real-time on 1x H200!)
   - 75.7 views/sec worst-case serial decode+GPU
 
-Designed for `hopper-prod` (8x B300 / H200 / H100) or `hf-jobs` (`h200` / `h200x8`).
+Designed for multi-GPU clusters (B300 / H200 / H100) or Hugging Face Jobs.
 Requires `HF_TOKEN` in environment only if reading private HF dataset repos.
 """
 

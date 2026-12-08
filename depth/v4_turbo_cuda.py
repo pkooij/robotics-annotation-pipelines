@@ -1,4 +1,4 @@
-"""FineRobotics V4-Turbo v2: High-Throughput GPU Inference & Zero-Sync CUDA Post-Processing
+"""V4-Turbo v2: High-Throughput GPU Inference & Zero-Sync CUDA Post-Processing
 for DA3-Nested-Large Apache 2.0 (392->Full).
 
 Eliminates ALL 5 production bottlenecks on NVIDIA H200 / B300:
