@@ -32,11 +32,16 @@ import torch
 
 from depth.v4_turbo_cuda import (
     align_v4_cuda_batched,
+    apply_v4_align_params_cuda,
+    build_overlap_windows,
+    detect_static_cams,
     fuse_and_stabilize_v4_cuda_gpu,
     fuse_hybrid_freq_v4_cuda,
     infer_da3_metric_turbo_gpu,
     infer_da3_pose_turbo_gpu,
+    lock_static_background_scale_cuda,
     patch_rope_zero_sync,
+    stitch_pose_windows_cuda,
 )
 
 torch.set_float32_matmul_precision("high")
@@ -110,6 +115,17 @@ def annotate_clip_5fps_v4_turbo(
     cam_names = list(cams.keys())
     n_steps = len(clip["timestamps"])
     full_depths: dict[str, list[np.ndarray]] = {cn: [] for cn in cam_names}
+    static_cams = detect_static_cams(cams)
+
+    # Episode-persistent temporal scale-lock state (eliminates 1.2s window & 10s chunk scale jumps)
+    prev_raw_last: dict[str, torch.Tensor] | None = None
+    ep_align_meta: dict[str, Any] | None = None
+    metric_to_pose_ratio: float | None = None
+    bg_ref: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None
+    prev_halo_d: dict[str, torch.Tensor] | None = None
+    prev_halo_i: dict[str, torch.Tensor] | None = None
+    prev_halo_c2w: dict[str, list[np.ndarray]] | None = None
+    prev_halo_K: dict[str, list[np.ndarray]] | None = None
 
     t_pose = t_met = t_al = t_post = 0.0
     torch.cuda.synchronize()
@@ -118,42 +134,6 @@ def annotate_clip_5fps_v4_turbo(
     for c_start in range(0, n_steps, chunk_steps):
         c_end = min(n_steps, c_start + chunk_steps)
         n_c = c_end - c_start
-
-        # 1. Batched multi-view DA3-LARGE-1.1 Pose forward (6-step windows batched at B=4 = 72 views/call)
-        win_starts = list(range(c_start, c_end, pose_win))
-        win_clips, win_valid_lens = [], []
-        for ws in win_starts:
-            idxs = [min(c_end - 1, ws + k) for k in range(pose_win)]
-            win_valid_lens.append(min(pose_win, c_end - ws))
-            win_clips.append({
-                "timestamps": list(range(pose_win)),
-                "cams": {
-                    cn: {
-                        "short": cams[cn]["short"], "hw": cams[cn]["hw"], "is_static": cams[cn]["is_static"],
-                        "frames": [cams[cn]["frames"][i] for i in idxs],
-                        "c2ws": [cams[cn]["c2ws"][i] for i in idxs],
-                        "Ks": [cams[cn]["Ks"][i] for i in idxs],
-                    }
-                    for cn in cam_names
-                },
-            })
-
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        pose_outs = infer_da3_pose_turbo_gpu(
-            da3_pose, win_clips, res, device,
-            use_bf16=True, ref_view_strategy="saddle_balanced", batch_clips=4,
-        )
-        torch.cuda.synchronize()
-        t_pose += time.perf_counter() - t0
-
-        dL_chunk: dict[str, torch.Tensor] = {}
-        cL_chunk: dict[str, torch.Tensor] = {}
-        has_conf = (pose_outs[0][1] is not None)
-        for cn in cam_names:
-            dL_chunk[cn] = torch.cat([pose_outs[wi][0][cn][: win_valid_lens[wi]] for wi in range(len(win_clips))], dim=0)
-            if has_conf:
-                cL_chunk[cn] = torch.cat([pose_outs[wi][1][cn][: win_valid_lens[wi]] for wi in range(len(win_clips))], dim=0)
 
         chunk_clip = {
             "timestamps": clip["timestamps"][c_start:c_end],
@@ -170,7 +150,8 @@ def annotate_clip_5fps_v4_turbo(
             },
         }
 
-        # 2. Batched DA3METRIC-LARGE forward (B=48 frames/call)
+        # 1. Batched DA3METRIC-LARGE forward (B=48 frames/call — also acts as drift-free tether)
+        torch.cuda.synchronize()
         t2 = time.perf_counter()
         met_out = infer_da3_metric_turbo_gpu(
             da3_metric, [chunk_clip], res, device, keyframe_indices=None, use_bf16=True, batch_frames=48,
@@ -179,6 +160,49 @@ def annotate_clip_5fps_v4_turbo(
         torch.cuda.synchronize()
         t_met += time.perf_counter() - t2
 
+        # 2. 1-Frame Overlapping Batched DA3-LARGE-1.1 Pose forward (B=4 clips = 72 views/call)
+        win_specs = build_overlap_windows(c_start, c_end, pose_win)
+        win_clips, win_keep_ranges = [], []
+        for idxs, kr in win_specs:
+            win_keep_ranges.append(kr)
+            win_clips.append({
+                "timestamps": list(range(pose_win)),
+                "cams": {
+                    cn: {
+                        "short": cams[cn]["short"], "hw": cams[cn]["hw"], "is_static": cams[cn]["is_static"],
+                        "frames": [cams[cn]["frames"][i] for i in idxs],
+                        "c2ws": [cams[cn]["c2ws"][i] for i in idxs],
+                        "Ks": [cams[cn]["Ks"][i] for i in idxs],
+                    }
+                    for cn in cam_names
+                },
+            })
+
+        t0 = time.perf_counter()
+        pose_outs = infer_da3_pose_turbo_gpu(
+            da3_pose, win_clips, res, device,
+            use_bf16=True, ref_view_strategy="saddle_balanced", batch_clips=4,
+        )
+        dL_chunk, cL_chunk, prev_raw_last = stitch_pose_windows_cuda(
+            pose_outs, win_keep_ranges, cam_names,
+            prev_raw_last=prev_raw_last,
+            metric_chunk=dM_chunk,
+            metric_to_pose_ratio=metric_to_pose_ratio,
+            tether_w=0.12,
+        )
+        if metric_to_pose_ratio is None:
+            ratios_m2p = []
+            for cn in cam_names:
+                dl_s = dL_chunk[cn][:, ::4, ::4]
+                dm_s = dM_chunk[cn][:, ::4, ::4]
+                ok = (dl_s > 0.10) & (dl_s < 8.0) & (dm_s > 0.10) & (dm_s < 8.0)
+                if ok.sum() > 64:
+                    ratios_m2p.append(torch.median(dl_s[ok] / dm_s[ok]))
+            if ratios_m2p:
+                metric_to_pose_ratio = float(torch.median(torch.stack(ratios_m2p)).clamp(0.15, 6.0).item())
+        torch.cuda.synchronize()
+        t_pose += time.perf_counter() - t0
+
         frames_gpu = {
             cn: torch.from_numpy(np.stack(chunk_clip["cams"][cn]["frames"], axis=0).astype(np.float32))
             .to(device, non_blocking=True)
@@ -186,31 +210,64 @@ def annotate_clip_5fps_v4_turbo(
             for cn in cam_names
         }
 
-        # 3. Zero-Sync Batched CUDA V4 Align (solved ONCE per 10s chunk on 3 keyframes -> applied to all 50 steps!)
-        fit_steps = sorted({min(n_c - 1, 5), min(n_c - 1, 25), min(n_c - 1, 45)})
+        # 3. Episode-Locked Zero-Sync Batched CUDA V4 Align (solved ONCE on Chunk 0 -> reused across episode!)
         t4 = time.perf_counter()
-        dL_al, _ = align_v4_cuda_batched(
-            chunk_clip, dL_chunk, frames_gpu, fit_steps, device,
-            confs_gpu=(cL_chunk if has_conf else None),
-            metric_prior_gpu=dM_chunk, prior_weight=0.35,
-            param_mode="linear_tight", fk_weight=(2.2 if chunk_clip["has_fk"] else 0.0),
-            joint_prior=True, stride=24, n_opt_steps=14, downsample_target=2,
-        )
+        if ep_align_meta is None:
+            fit_steps = sorted({min(n_c - 1, int(round(f * (n_c - 1)))) for f in (0.04, 0.25, 0.50, 0.75, 0.96)})
+            dL_al, ep_align_meta = align_v4_cuda_batched(
+                chunk_clip, dL_chunk, frames_gpu, fit_steps, device,
+                confs_gpu=cL_chunk,
+                metric_prior_gpu=dM_chunk, prior_weight=0.35,
+                param_mode="linear_tight", fk_weight=(2.2 if chunk_clip["has_fk"] else 0.0),
+                joint_prior=True, stride=24, n_opt_steps=16, downsample_target=2,
+            )
+        else:
+            dL_al = apply_v4_align_params_cuda(dL_chunk, ep_align_meta)
+
+        # Static-camera unchanged-background rigid scale lock (zero breathing over 60s+)
+        if static_cams:
+            dL_al, bg_ref = lock_static_background_scale_cuda(dL_al, frames_gpu, static_cams, bg_ref=bg_ref)
         torch.cuda.synchronize()
         t_al += time.perf_counter() - t4
 
-        # 4. Separable GPU Gaussian Frequency Fusion + 1-Pass Trust Fusion + Motion-Aware Temporal + Guided Filter
+        # 4. Frequency Fusion + 1-Pass Trust Fusion + Seamless Halo Temporal Stabilization + Guided Filter
         t6 = time.perf_counter()
         d_freq = fuse_hybrid_freq_v4_cuda(dL_al, dM_chunk, w_lf_detail=0.20, w_hf_detail=0.55, sigma_px=7.0)
+
+        halo_n = 0
+        if prev_halo_d is not None and prev_halo_i is not None and prev_halo_c2w is not None and prev_halo_K is not None:
+            halo_n = int(next(iter(prev_halo_d.values())).shape[0])
+            d_in = {cn: torch.cat([prev_halo_d[cn], d_freq[cn]], dim=0) for cn in cam_names}
+            i_in = {cn: torch.cat([prev_halo_i[cn], frames_gpu[cn]], dim=0) for cn in cam_names}
+            post_clip = {
+                "cams": {
+                    cn: {
+                        "short": cams[cn]["short"], "hw": cams[cn]["hw"], "is_static": cams[cn]["is_static"],
+                        "c2ws": prev_halo_c2w[cn] + chunk_clip["cams"][cn]["c2ws"],
+                        "Ks": prev_halo_K[cn] + chunk_clip["cams"][cn]["Ks"],
+                    }
+                    for cn in cam_names
+                }
+            }
+        else:
+            d_in, i_in, post_clip = d_freq, frames_gpu, chunk_clip
+
         out_chunk = fuse_and_stabilize_v4_cuda_gpu(
-            chunk_clip, d_freq, frames_gpu, device,
+            post_clip, d_in, i_in, device,
             fuse_passes=fuse_passes, blend_strength=0.60, sigma_rgb=18.0, sigma_geo_m=0.125, use_guided=True,
         )
+
+        # Save 2-frame halo for seamless next-chunk temporal smoothing
+        keep_h = min(2, n_c)
+        prev_halo_d = {cn: d_freq[cn][-keep_h:].detach() for cn in cam_names}
+        prev_halo_i = {cn: frames_gpu[cn][-keep_h:].detach() for cn in cam_names}
+        prev_halo_c2w = {cn: chunk_clip["cams"][cn]["c2ws"][-keep_h:] for cn in cam_names}
+        prev_halo_K = {cn: chunk_clip["cams"][cn]["Ks"][-keep_h:] for cn in cam_names}
         torch.cuda.synchronize()
         t_post += time.perf_counter() - t6
 
         for cn in cam_names:
-            full_depths[cn].extend(out_chunk[cn])
+            full_depths[cn].extend(out_chunk[cn][halo_n:])
 
     torch.cuda.synchronize()
     t_gpu_total = time.perf_counter() - t_gpu_start

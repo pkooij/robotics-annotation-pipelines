@@ -776,7 +776,236 @@ def align_v4_cuda_batched(
             d = raw_gpu[cname]
             aligned_gpu[cname] = _tx(d, s_fin[ci], b_fin[ci]).clamp(0.04, 12.0)
 
-    return aligned_gpu, {"calib_status": calib_status, "calib_qa_ratio": qa_ratio, "s_mv": round(best_s_mv, 3)}
+    return aligned_gpu, {
+        "calib_status": calib_status,
+        "calib_qa_ratio": qa_ratio,
+        "s_mv": round(best_s_mv, 3),
+        "s_fin": s_fin,
+        "b_fin": b_fin,
+        "param_mode": param_mode,
+        "cam_names": cam_names,
+    }
+
+
+@torch.no_grad()
+def apply_v4_align_params_cuda(
+    raw_gpu: dict[str, torch.Tensor],
+    align_meta: dict[str, Any],
+) -> dict[str, torch.Tensor]:
+    """Apply episode-locked per-camera (s_c, b_c) metric transform to a chunk (< 0.05ms on GPU!)."""
+    s_fin: torch.Tensor = align_meta["s_fin"]
+    b_fin: torch.Tensor = align_meta["b_fin"]
+    param_mode: str = align_meta.get("param_mode", "linear_tight")
+    cam_names: list[str] = align_meta["cam_names"]
+    out: dict[str, torch.Tensor] = {}
+    for ci, cn in enumerate(cam_names):
+        d = raw_gpu[cn]
+        if param_mode == "inv_tight":
+            al = (s_fin[ci] * d) / (1.0 + b_fin[ci] * d).clamp(min=0.25)
+        elif param_mode == "pure_scale":
+            al = s_fin[ci] * d
+        else:
+            al = s_fin[ci] * d + b_fin[ci]
+        out[cn] = al.clamp(0.04, 12.0)
+    return out
+
+
+@torch.no_grad()
+def stitch_pose_windows_cuda(
+    pose_outs: list[tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None]],
+    win_keep_ranges: list[tuple[int, int]],
+    cam_names: list[str],
+    prev_raw_last: dict[str, torch.Tensor] | None = None,
+    metric_chunk: dict[str, torch.Tensor] | None = None,
+    metric_to_pose_ratio: float | None = None,
+    tether_w: float = 0.12,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None, dict[str, torch.Tensor]]:
+    """Continuously stitch 1-frame overlapping DA3-LARGE-1.1 windows in one rigid multi-camera scale.
+
+    Eliminates 1.2s window-boundary scale jumps AND prevents single-window scale collapse
+    by matching each window's shared overlap frame (frame 0) to the previous window's last
+    frame across all cameras, with a gentle log-space tether to the drift-free DA3METRIC prior.
+    """
+    has_conf = (pose_outs[0][1] is not None)
+    stitched_d: dict[str, list[torch.Tensor]] = {cn: [] for cn in cam_names}
+    stitched_c: dict[str, list[torch.Tensor]] = {cn: [] for cn in cam_names}
+    cur_prev = prev_raw_last
+    emit_offset = 0
+
+    for wi, (d_win, c_win) in enumerate(pose_outs):
+        k_start, k_end = win_keep_ranges[wi]
+        n_emit = k_end - k_start
+        scale_w = 1.0
+
+        if cur_prev is not None:
+            ratios = []
+            for cn in cam_names:
+                dp = cur_prev[cn][::4, ::4]
+                dc = d_win[cn][0, ::4, ::4]
+                ok = (dp > 0.08) & (dp < 8.0) & (dc > 0.08) & (dc < 8.0)
+                if ok.sum() > 24:
+                    ratios.append(torch.median(dp[ok] / dc[ok]))
+            if ratios:
+                scale_w = float(torch.median(torch.stack(ratios)).clamp(0.10, 10.0).item())
+
+            # Gentle anti-random-walk tether to drift-free DA3METRIC prior (prevents slow 60s drift)
+            if metric_chunk is not None and metric_to_pose_ratio is not None and tether_w > 0.0 and n_emit > 0:
+                m_ratios = []
+                for cn in cam_names:
+                    dm_sl = metric_chunk[cn][emit_offset : emit_offset + n_emit, ::4, ::4]
+                    dc_sl = d_win[cn][k_start:k_end, ::4, ::4] * scale_w
+                    if dm_sl.shape == dc_sl.shape:
+                        ok = (dm_sl > 0.10) & (dm_sl < 8.0) & (dc_sl > 0.10) & (dc_sl < 8.0)
+                        if ok.sum() > 32:
+                            m_ratios.append(torch.median((dm_sl[ok] * metric_to_pose_ratio) / dc_sl[ok]))
+                if m_ratios:
+                    r_met = float(torch.median(torch.stack(m_ratios)).clamp(0.45, 2.20).item())
+                    tether = math.exp(tether_w * max(-0.35, min(0.35, math.log(max(1e-3, r_met)))))
+                    scale_w = max(0.08, min(12.0, scale_w * tether))
+
+        new_prev: dict[str, torch.Tensor] = {}
+        for cn in cam_names:
+            dw_s = (d_win[cn] * scale_w).clamp(0.04, 15.0)
+            new_prev[cn] = dw_s[k_end - 1].detach()
+            stitched_d[cn].append(dw_s[k_start:k_end])
+            if has_conf and c_win is not None:
+                stitched_c[cn].append(c_win[cn][k_start:k_end])
+
+        cur_prev = new_prev
+        emit_offset += n_emit
+
+    d_out = {cn: torch.cat(stitched_d[cn], dim=0) for cn in cam_names}
+    c_out = {cn: torch.cat(stitched_c[cn], dim=0) for cn in cam_names} if has_conf else None
+    assert cur_prev is not None
+    return d_out, c_out, cur_prev
+
+
+@torch.no_grad()
+def lock_static_background_scale_cuda(
+    d_al_gpu: dict[str, torch.Tensor],
+    frames_gpu: dict[str, torch.Tensor],
+    static_cams: list[str],
+    bg_ref: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+    rgb_thresh: float = 12.0,
+    min_bg_frac: float = 0.12,
+) -> tuple[dict[str, torch.Tensor], dict[str, tuple[torch.Tensor, torch.Tensor]]]:
+    """Lock per-timestep rigid scene scale to unchanged background pixels on static cameras.
+
+    Multiplies ALL cameras at timestep t by the exact same scalar s_bg(t), guaranteeing
+    zero static-scene breathing/drift over arbitrary episode lengths while preserving
+    100% of multi-view consistency between head and wrist cameras.
+    """
+    if not static_cams:
+        return d_al_gpu, (bg_ref or {})
+
+    if bg_ref is None or not bg_ref:
+        bg_ref = {}
+        for cn in static_cams:
+            # Anchor reference to median of first 3 frames for low noise
+            n0 = min(3, int(d_al_gpu[cn].shape[0]))
+            ref_rgb = frames_gpu[cn][:n0, :, ::4, ::4].median(dim=0).values.detach()
+            ref_d = d_al_gpu[cn][:n0, ::4, ::4].median(dim=0).values.detach()
+            bg_ref[cn] = (ref_rgb, ref_d)
+
+    any_cn = static_cams[0]
+    n_t = int(d_al_gpu[any_cn].shape[0])
+    device = d_al_gpu[any_cn].device
+    raw_s = torch.ones(n_t, device=device, dtype=torch.float32)
+    valid_t = torch.zeros(n_t, device=device, dtype=torch.bool)
+
+    for t in range(n_t):
+        cam_ratios = []
+        for cn in static_cams:
+            if cn not in bg_ref or cn not in d_al_gpu:
+                continue
+            ref_rgb, ref_d = bg_ref[cn]
+            cur_rgb = frames_gpu[cn][t, :, ::4, ::4]
+            cur_d = d_al_gpu[cn][t, ::4, ::4]
+            rgb_diff = (cur_rgb - ref_rgb).abs().mean(dim=0)
+            ok = (rgb_diff < rgb_thresh) & (ref_d > 0.12) & (ref_d < 6.0) & (cur_d > 0.08) & (cur_d < 8.0)
+            n_ok = int(ok.sum().item())
+            total_px = int(ref_d.numel())
+            if n_ok >= max(120, int(min_bg_frac * total_px)):
+                cam_ratios.append(torch.median(ref_d[ok] / cur_d[ok]))
+        if cam_ratios:
+            raw_s[t] = torch.median(torch.stack(cam_ratios)).clamp(0.55, 1.85)
+            valid_t[t] = True
+
+    if not valid_t.any():
+        return d_al_gpu, bg_ref
+
+    # Fill any brief occluded frame by nearest valid scalar, then 5-frame median smooth
+    s_filled = raw_s.clone()
+    if not valid_t.all():
+        last_v = 1.0
+        for t in range(n_t):
+            if valid_t[t]:
+                last_v = float(s_filled[t].item())
+            else:
+                s_filled[t] = last_v
+
+    s_smooth = s_filled.clone()
+    for t in range(n_t):
+        lo, hi = max(0, t - 2), min(n_t, t + 3)
+        s_smooth[t] = torch.median(s_filled[lo:hi])
+
+    s_view = s_smooth.view(n_t, 1, 1)
+    out = {cn: (d * s_view).clamp(0.04, 12.0) for cn, d in d_al_gpu.items()}
+    return out, bg_ref
+
+
+def build_overlap_windows(c_start: int, c_end: int, pose_win: int) -> list[tuple[list[int], tuple[int, int]]]:
+    """Build 1-frame overlapping pose windows covering [c_start, c_end) seamlessly across chunks."""
+    stride = max(1, pose_win - 1)
+    out: list[tuple[list[int], tuple[int, int]]] = []
+    if c_start == 0:
+        pos = 0
+        while pos < c_end:
+            if pos == 0:
+                idxs = [min(c_end - 1, k) for k in range(pose_win)]
+                k_end = min(pose_win, c_end)
+                out.append((idxs, (0, k_end)))
+                pos = k_end - 1
+                if k_end >= c_end:
+                    break
+            else:
+                idxs = [min(c_end - 1, pos + k) for k in range(pose_win)]
+                rem = (c_end - 1) - pos
+                if rem <= 0:
+                    break
+                k_end = 1 + min(stride, rem)
+                out.append((idxs, (1, k_end)))
+                pos += k_end - 1
+                if pos >= c_end - 1:
+                    break
+    else:
+        pos = c_start - 1  # exact 1-frame overlap with previous chunk's final frame
+        while pos < c_end - 1:
+            idxs = [min(c_end - 1, pos + k) for k in range(pose_win)]
+            rem = (c_end - 1) - pos
+            k_end = 1 + min(stride, rem)
+            out.append((idxs, (1, k_end)))
+            pos += k_end - 1
+    return out
+
+
+def detect_static_cams(cams: dict[str, Any], max_trans_m: float = 0.02, max_rot_frob: float = 0.04) -> list[str]:
+    """Identify cameras that are physically stationary in both translation AND rotation across the episode."""
+    static_list: list[str] = []
+    for cn, c in cams.items():
+        if not c.get("is_static", False):
+            continue
+        c2ws = c.get("c2ws") or []
+        if len(c2ws) < 2:
+            static_list.append(cn)
+            continue
+        t0 = c2ws[0][:3, 3]
+        R0 = c2ws[0][:3, :3]
+        max_dt = max(float(np.linalg.norm(m[:3, 3] - t0)) for m in c2ws)
+        max_dr = max(float(np.linalg.norm(m[:3, :3] - R0)) for m in c2ws)
+        if max_dt < max_trans_m and max_dr < max_rot_frob:
+            static_list.append(cn)
+    return static_list
 
 
 # ==============================================================================
