@@ -39,6 +39,7 @@ from depth.v4_turbo_cuda import (
     fuse_hybrid_freq_v4_cuda,
     infer_da3_metric_turbo_gpu,
     infer_da3_pose_turbo_gpu,
+    is_wrist_camera,
     lock_static_background_scale_cuda,
     patch_rope_zero_sync,
     stitch_pose_windows_cuda,
@@ -230,9 +231,13 @@ def annotate_clip_5fps_v4_turbo(
         torch.cuda.synchronize()
         t_al += time.perf_counter() - t4
 
-        # 4. Frequency Fusion + 1-Pass Trust Fusion + Seamless Halo Temporal Stabilization + Guided Filter
+        # 4. Frequency Fusion (Wrist LF=0.05) + PropGate 1-Pass Trust Fusion + Seamless Halo Temporal + Guided Filter
         t6 = time.perf_counter()
-        d_freq = fuse_hybrid_freq_v4_cuda(dL_al, dM_chunk, w_lf_detail=0.20, w_hf_detail=0.55, sigma_px=7.0)
+        wrist_cams = {cn for cn in cam_names if is_wrist_camera(cn, cams[cn])}
+        d_freq = fuse_hybrid_freq_v4_cuda(
+            dL_al, dM_chunk, w_lf_detail=0.20, w_hf_detail=0.55, sigma_px=7.0,
+            wrist_cams=wrist_cams, w_lf_wrist=0.05,
+        )
 
         halo_n = 0
         if prev_halo_d is not None and prev_halo_i is not None and prev_halo_c2w is not None and prev_halo_K is not None:
@@ -254,7 +259,8 @@ def annotate_clip_5fps_v4_turbo(
 
         out_chunk = fuse_and_stabilize_v4_cuda_gpu(
             post_clip, d_in, i_in, device,
-            fuse_passes=fuse_passes, blend_strength=0.60, sigma_rgb=18.0, sigma_geo_m=0.125, use_guided=True,
+            fuse_passes=fuse_passes, blend_strength=0.60, sigma_rgb=18.0, sigma_geo_m=0.125,
+            use_guided=True, prop_gate=True, far_head_boost=2.0, wrist_blend_far=0.72,
         )
 
         # Save 2-frame halo for seamless next-chunk temporal smoothing
