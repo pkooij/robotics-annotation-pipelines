@@ -5,11 +5,9 @@ Production-ready, benchmark-verified pipelines for large-scale physical-AI datas
 1. **`depth/` — Multi-View Metric Depth @ 5 fps (`V4-Turbo · 392+392 + 1-Pass CUDA Fusion`, 100% Apache 2.0)**
    - Fuses **`depth-anything/DA3-LARGE-1.1`** (multi-view pose-conditioned geometry) + **`depth-anything/DA3METRIC-LARGE`** (sharp single-view metric prior) with full-CUDA alignment, separable-Gaussian frequency fusion, 1-pass asymmetric trust fusion, motion-aware temporal filtering, and edge-gated guided sharpening.
    - **Measured speed:** **`100.4 views/sec`** on 1× NVIDIA H200 (`6.93×` real-time across 10 random 1-min videos = `8,700` real 5 fps views; **`19.5×` faster** than unoptimized CPU post-processing).
-   - **Compute target:** Internal **`hopper-prod`** (B300/H200/H100) or **`hf-jobs`** (`h200x8`).
 2. **`subtask/` — Multi-Abstraction Steerable Language & Kinematics (`Gemini 3.8 Flash · 0.5fps Compact + VQA + r4r FK`)**
    - Produces **all 7 steerable supervision layers** per episode: **Episode Task**, **Subtasks**, **Plans**, **Episodic Memory (MEM)**, **REP-103 Atomic Motions**, **Spatial/Attribute/Count VQA**, **Contact-Anchored 2D VLM Points**, and **2D/3D Gripper Traces**.
    - Chosen over `GLM-5.3 Flash` because `Gemini 3.8 Flash` avoids critical left/right & object hallucination errors at virtually identical cost.
-   - **Compute target:** **`hopper-cpu`** (video decode + deterministic FK kinematics + Parquet export) + **Direct Google Gemini API** (Flex/Batch + Explicit Context Caching).
 
 ---
 
