@@ -7,46 +7,11 @@
 
 ---
 
-## 🎨 Architecture: Exact Inputs → 5-Stage CUDA Engine → Exact Outputs
+## Architecture: Exact Inputs → 5-Stage CUDA Engine → Exact Outputs
 
-```mermaid
-flowchart LR
-    classDef inp fill:#0284c7,stroke:#0369a1,stroke-width:2px,color:#ffffff,font-weight:bold
-    classDef net fill:#4f46e5,stroke:#3730a3,stroke-width:2px,color:#ffffff,font-weight:bold
-    classDef cuda fill:#7c3aed,stroke:#5b21b6,stroke-width:2px,color:#ffffff,font-weight:bold
-    classDef out fill:#059669,stroke:#065f46,stroke-width:2px,color:#ffffff,font-weight:bold
-
-    subgraph IN["📥 INPUTS (10s Chunk @ 5 fps)"]
-        I1["🎥 3-Cam RGB Frames\n50 steps × 3 cams = 150 views"]:::inp
-        I2["📐 r4r Camera Poses\nc2w (4×4) + Intrinsics K (3×3)"]:::inp
-        I3["🦾 Optional Robot FK\n3D End-Effector World Points"]:::inp
-    end
-
-    subgraph ENGINE["⚡ V4-TURBO CUDA PIPELINE (GPU Node / Cloud Jobs)"]
-        S1["1. GPU Preprocess +\nZero-Sync RoPE\n(Resize 392, 0 CPU syncs)"]:::cuda
-        S2["2. DA3-LARGE-1.1 (392)\nBF16 · B=4 Clips (72 views)\nPose-Conditioned Geometry"]:::net
-        S3["3. DA3METRIC-LARGE (392)\nBF16 · B=48 Frames\nSharp Metric Prior"]:::net
-        S4["4. Batched CUDA V4 Align\nOnce / 10s Chunk (3 KFs)\nAuto-QA FK + <14cm Wrist Gate"]:::cuda
-        S5["5. CUDA Fusion & Polish\n• Separable Gaussian Freq Blend\n• 1-Pass Asymmetric Trust Fusion\n• Motion-Aware Temporal + Guided"]:::cuda
-
-        S1 --> S2
-        S1 --> S3
-        S2 --> S4
-        S3 --> S4
-        S4 --> S5
-        S3 --> S5
-    end
-
-    subgraph OUT["📦 EXACT OUTPUTS"]
-        O1["🗺️ Full-Res 5 fps Metric Depth\n• All 3 Cameras (Top + Wrists)\n• Lossless uint16 Millimeters\n• Multi-View Aligned (Meters)"]:::out
-    end
-
-    I1 --> S1
-    I2 --> S2
-    I2 --> S4
-    I3 --> S4
-    S5 --> O1
-```
+<p align="center">
+  <img src="../assets/depth_pipeline.svg" alt="Depth Pipeline Architecture — 5 fps Multi-View Metric Depth (V4-Turbo)" width="100%" />
+</p>
 
 ---
 

@@ -1,0 +1,255 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 648" width="1260" height="648">
+  <defs>
+    <filter id="shadow" x="-6%" y="-8%" width="112%" height="120%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.09"/>
+    </filter>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
+    </linearGradient>
+    <linearGradient id="inpGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <linearGradient id="depthGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#4338ca"/>
+    </linearGradient>
+    <linearGradient id="cpuGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ec4899"/>
+      <stop offset="100%" stop-color="#be185d"/>
+    </linearGradient>
+    <linearGradient id="vlmGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+    <linearGradient id="outDGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <linearGradient id="outLGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+    <marker id="arrIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4f46e5"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#db2777"/>
+    </marker>
+    <marker id="arrEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .h1 { font-size: 20px; font-weight: 800; fill: #0f172a; }
+    .sub { font-size: 12.5px; font-weight: 500; fill: #475569; }
+    .lane { font-size: 11.8px; font-weight: 800; letter-spacing: 0.07em; }
+    .ctitle { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+    .cbody { font-size: 11.4px; font-weight: 500; fill: #334155; }
+    .badge { font-size: 9.8px; font-weight: 700; fill: #ffffff; letter-spacing: 0.04em; }
+    .wtitle { font-size: 13.5px; font-weight: 700; fill: #ffffff; }
+    .wbody { font-size: 11.2px; font-weight: 500; fill: rgba(255,255,255,0.93); }
+    .wire { font-size: 9.8px; font-weight: 700; }
+    .lchip { font-size: 9.8px; font-weight: 700; letter-spacing: 0.04em; }
+  </style>
+
+  <!-- Canvas -->
+  <rect width="1260" height="648" rx="18" fill="url(#bgGrad)"/>
+
+  <!-- Header -->
+  <text x="32" y="40" class="h1">Robotics Annotation Pipelines — Inputs, Processing &amp; LeRobot v3 Outputs</text>
+  <text x="32" y="60" class="sub">Clean separation of 5 fps Multi-View Metric Depth (depth/) and Steerable Multi-Abstraction Supervision (subtask/)</text>
+
+  <!-- LANE BACKPLATES -->
+  <!-- Lane 1: Inputs -->
+  <rect x="24" y="82" width="268" height="542" rx="14" fill="#e0f2fe" fill-opacity="0.48" stroke="#bae6fd" stroke-width="1.5"/>
+  <text x="42" y="108" class="lane" fill="#0369a1">1 · EXACT INPUTS</text>
+
+  <!-- Lane 2A: Depth Pipeline -->
+  <rect x="352" y="82" width="526" height="234" rx="14" fill="#eef2ff" fill-opacity="0.74" stroke="#c7d2fe" stroke-width="1.5"/>
+  <text x="370" y="108" class="lane" fill="#3730a3">2A · DEPTH PIPELINE (depth/)</text>
+  <rect x="742" y="92" width="118" height="22" rx="11" fill="#e0e7ff" stroke="#c7d2fe" stroke-width="1"/>
+  <text x="801" y="106.5" text-anchor="middle" class="lchip" fill="#3730a3">GPU · APACHE 2.0</text>
+
+  <!-- Lane 2B: Steerable Pipeline -->
+  <rect x="352" y="366" width="526" height="258" rx="14" fill="#fffbeb" fill-opacity="0.82" stroke="#fde68a" stroke-width="1.5"/>
+  <text x="370" y="392" class="lane" fill="#b45309">2B · STEERABLE (subtask/)</text>
+  <rect x="734" y="376" width="126" height="22" rx="11" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
+  <text x="797" y="390.5" text-anchor="middle" class="lchip" fill="#b45309">CPU + GEMINI API</text>
+
+  <!-- Lane 3: Outputs -->
+  <rect x="920" y="82" width="316" height="542" rx="14" fill="#ecfdf5" fill-opacity="0.68" stroke="#a7f3d0" stroke-width="1.5"/>
+  <text x="938" y="108" class="lane" fill="#065f46">3 · EXACT OUTPUTS (LEROBOT v3)</text>
+
+  <!-- ==================== COLUMN 1: INPUT CARDS ==================== -->
+  <!-- Card 1A: Multi-Cam RGB Videos -->
+  <rect x="40" y="128" width="236" height="140" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="40" y="128" width="7" height="140" rx="3.5" fill="url(#inpGrad)"/>
+  <rect x="58" y="141" width="56" height="20" rx="10" fill="url(#inpGrad)"/>
+  <text x="86" y="154.5" text-anchor="middle" class="badge">VIDEO</text>
+  <text x="58" y="182" class="ctitle">Multi-Cam RGB Videos</text>
+  <text x="58" y="201" class="cbody">• Head / Top camera (MP4)</text>
+  <text x="58" y="218" class="cbody">• Left &amp; Right wrist cameras</text>
+  <text x="58" y="235" class="cbody">• Sampled at 5 fps (depth)</text>
+  <text x="58" y="252" class="cbody">• Sampled at 0.5 fps (VLM)</text>
+
+  <!-- Card 1B: Calibrated Camera Poses -->
+  <rect x="40" y="290" width="236" height="140" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="40" y="290" width="7" height="140" rx="3.5" fill="url(#inpGrad)"/>
+  <rect x="58" y="303" width="88" height="20" rx="10" fill="url(#inpGrad)"/>
+  <text x="102" y="316.5" text-anchor="middle" class="badge">CALIBRATION</text>
+  <text x="58" y="344" class="ctitle">Calibrated Camera Poses</text>
+  <text x="58" y="363" class="cbody">• Extrinsics c2w (4×4 SE3)</text>
+  <text x="58" y="380" class="cbody">• Intrinsics K (3×3 per cam)</text>
+  <text x="58" y="397" class="cbody">• Used for multi-view 3D</text>
+  <text x="58" y="414" class="cbody">• Used for 2D FK projection</text>
+
+  <!-- Card 1C: Robot FK & Gripper State -->
+  <rect x="40" y="452" width="236" height="152" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="40" y="452" width="7" height="152" rx="3.5" fill="url(#inpGrad)"/>
+  <rect x="58" y="465" width="80" height="20" rx="10" fill="url(#inpGrad)"/>
+  <text x="98" y="478.5" text-anchor="middle" class="badge">KINEMATICS</text>
+  <text x="58" y="506" class="ctitle">Robot FK &amp; Gripper State</text>
+  <text x="58" y="525" class="cbody">• 3D End-Effector poses</text>
+  <text x="58" y="542" class="cbody">• Gripper open / close events</text>
+  <text x="58" y="559" class="cbody">• Optional depth scale gate</text>
+  <text x="58" y="576" class="cbody">• Atomic motion &amp; cut triggers</text>
+
+  <!-- ==================== COLUMN 2A: DEPTH PIPELINE ==================== -->
+  <!-- Card 2A-1: Dual DA3 -->
+  <rect x="370" y="128" width="226" height="170" rx="12" fill="url(#depthGrad)" filter="url(#shadow)"/>
+  <rect x="384" y="140" width="98" height="20" rx="10" fill="rgba(255,255,255,0.22)"/>
+  <text x="433" y="153.5" text-anchor="middle" class="badge">MODELS (BF16)</text>
+  <text x="386" y="180" class="wtitle">Dual Depth Anything 3</text>
+  <text x="386" y="199" class="wbody">• DA3-LARGE-1.1 (392)</text>
+  <text x="386" y="216" class="wbody">  Multi-view pose geometry</text>
+  <text x="386" y="233" class="wbody">• DA3METRIC-LARGE (392)</text>
+  <text x="386" y="250" class="wbody">  Sharp single-view metric</text>
+  <text x="386" y="267" class="wbody">• Batched GPU inference</text>
+
+  <!-- Card 2A-2: CUDA Align & Fuse -->
+  <rect x="634" y="128" width="226" height="170" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="634" y="128" width="7" height="170" rx="3.5" fill="url(#depthGrad)"/>
+  <rect x="652" y="140" width="78" height="20" rx="10" fill="url(#depthGrad)"/>
+  <text x="691" y="153.5" text-anchor="middle" class="badge">CUDA POST</text>
+  <text x="652" y="180" class="ctitle">Align, Fuse &amp; Stabilize</text>
+  <text x="652" y="199" class="cbody">• Multi-view + FK metric align</text>
+  <text x="652" y="216" class="cbody">• Frequency detail fusion</text>
+  <text x="652" y="233" class="cbody">• 1-pass cross-cam fusion</text>
+  <text x="652" y="250" class="cbody">  (head anchors moving wrists)</text>
+  <text x="652" y="267" class="cbody">• Temporal + edge sharpening</text>
+
+  <!-- ==================== COLUMN 2B: STEERABLE PIPELINE ==================== -->
+  <!-- Card 2B-1: FK Kinematics -->
+  <rect x="370" y="414" width="146" height="190" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="370" y="414" width="7" height="190" rx="3.5" fill="url(#cpuGrad)"/>
+  <rect x="388" y="426" width="78" height="20" rx="10" fill="url(#cpuGrad)"/>
+  <text x="427" y="439.5" text-anchor="middle" class="badge">STEP 1 · CPU</text>
+  <text x="388" y="466" class="ctitle">FK Kinematics</text>
+  <text x="388" y="486" class="cbody">• Gripper cuts</text>
+  <text x="388" y="503" class="cbody">• Atomic motions</text>
+  <text x="388" y="520" class="cbody">• 2D/3D EE tracks</text>
+  <text x="388" y="537" class="cbody">• Contact pixels</text>
+  <text x="388" y="558" class="cbody" fill="#64748b">(r4r_kinematics)</text>
+
+  <!-- Card 2B-2: Gemini 3.8 Flash -->
+  <rect x="540" y="414" width="152" height="190" rx="12" fill="url(#vlmGrad)" filter="url(#shadow)"/>
+  <rect x="554" y="426" width="78" height="20" rx="10" fill="rgba(255,255,255,0.24)"/>
+  <text x="593" y="439.5" text-anchor="middle" class="badge">STEP 2 · API</text>
+  <text x="556" y="466" class="wtitle">Gemini 3.8 Flash</text>
+  <text x="556" y="486" class="wbody">• 0.5 fps video</text>
+  <text x="556" y="503" class="wbody">• Cached prompt</text>
+  <text x="556" y="520" class="wbody">• Kinematic cuts</text>
+  <text x="556" y="537" class="wbody">• Compact JSON:</text>
+  <text x="556" y="554" class="wbody">  task, sub, VQA</text>
+
+  <!-- Card 2B-3: Expand & Pack -->
+  <rect x="716" y="414" width="144" height="190" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="716" y="414" width="7" height="190" rx="3.5" fill="url(#cpuGrad)"/>
+  <rect x="734" y="426" width="78" height="20" rx="10" fill="url(#cpuGrad)"/>
+  <text x="773" y="439.5" text-anchor="middle" class="badge">STEP 3 · CPU</text>
+  <text x="734" y="466" class="ctitle">Expand &amp; Pack</text>
+  <text x="734" y="486" class="cbody">• Cut snapping</text>
+  <text x="734" y="503" class="cbody">• Plans &amp; MEM</text>
+  <text x="734" y="520" class="cbody">• 2D VLM points</text>
+  <text x="734" y="537" class="cbody">• LeRobot v3</text>
+  <text x="734" y="554" class="cbody">  Parquet export</text>
+
+  <!-- ==================== COLUMN 3: OUTPUT CARDS ==================== -->
+  <!-- Card 3A: Multi-View Metric Depth -->
+  <rect x="938" y="128" width="280" height="170" rx="12" fill="url(#outDGrad)" filter="url(#shadow)"/>
+  <rect x="952" y="140" width="98" height="20" rx="10" fill="rgba(255,255,255,0.22)"/>
+  <text x="1001" y="153.5" text-anchor="middle" class="badge">DEPTH @ 5 FPS</text>
+  <text x="954" y="180" class="wtitle">Multi-View Metric Depth</text>
+  <text x="954" y="199" class="wbody">• All 3 cameras at full resolution</text>
+  <text x="954" y="216" class="wbody">• Lossless uint16 millimeters</text>
+  <text x="954" y="233" class="wbody">• Aligned in shared 3D meters</text>
+  <text x="954" y="250" class="wbody">• 221.9 mm real RGB-D MAE</text>
+  <text x="954" y="267" class="wbody">• Ready for 3D clouds &amp; VLAs</text>
+
+  <!-- Card 3B: language_persistent -->
+  <rect x="938" y="346" width="280" height="120" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="938" y="346" width="7" height="120" rx="3.5" fill="url(#outLGrad)"/>
+  <rect x="956" y="358" width="132" height="20" rx="10" fill="url(#outLGrad)"/>
+  <text x="1022" y="371.5" text-anchor="middle" class="badge">PERSISTENT PARQUET</text>
+  <text x="956" y="398" class="ctitle">language_persistent</text>
+  <text x="956" y="417" class="cbody">• Episode task &amp; subtasks (arm)</text>
+  <text x="956" y="434" class="cbody">• Plans &amp; episodic memory (MEM)</text>
+  <text x="956" y="451" class="cbody">• REP-103 atomic motions</text>
+
+  <!-- Card 3C: language_events -->
+  <rect x="938" y="484" width="280" height="120" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="938" y="484" width="7" height="120" rx="3.5" fill="url(#outLGrad)"/>
+  <rect x="956" y="496" width="110" height="20" rx="10" fill="url(#outLGrad)"/>
+  <text x="1011" y="509.5" text-anchor="middle" class="badge">EVENTS PARQUET</text>
+  <text x="956" y="536" class="ctitle">language_events</text>
+  <text x="956" y="555" class="cbody">• 2 Structured VQA/ep (sp/at/ct)</text>
+  <text x="956" y="572" class="cbody">• Contact-anchored 2D VLM points</text>
+  <text x="956" y="589" class="cbody">• 2D &amp; 3D gripper traces</text>
+
+  <!-- ==================== CLEAN GUTTER-ROUTED ARROWS (ZERO CARD OVERLAP!) ==================== -->
+  <!-- 1. Multi-Cam RGB -> Dual DA3 (straight horizontal) -->
+  <path d="M 276 184 L 365 184" fill="none" stroke="#4f46e5" stroke-width="2.2" marker-end="url(#arrIndigo)"/>
+
+  <!-- 2. Calibrated Camera Poses -> Dual DA3 (clean rounded elbow in gutter x=306) -->
+  <path d="M 276 322 L 298 322 Q 306 322 306 314 L 306 248 Q 306 240 314 240 L 365 240" fill="none" stroke="#4f46e5" stroke-width="2.2" marker-end="url(#arrIndigo)"/>
+
+  <!-- 3. Calibrated Camera Poses -> FK Kinematics (clean rounded elbow in gutter x=306) -->
+  <path d="M 276 392 L 298 392 Q 306 392 306 400 L 306 462 Q 306 470 314 470 L 365 470" fill="none" stroke="#db2777" stroke-width="2.2" marker-end="url(#arrRose)"/>
+
+  <!-- 4. Robot FK -> FK Kinematics (straight horizontal) -->
+  <path d="M 276 532 L 365 532" fill="none" stroke="#db2777" stroke-width="2.2" marker-end="url(#arrRose)"/>
+
+  <!-- 5. Multi-Cam RGB (0.5 fps) -> Gemini 3.8 Flash (routed cleanly through gutter x=322 -> channel y=349 -> drops into Gemini top x=616) -->
+  <path d="M 276 218 L 314 218 Q 322 218 322 226 L 322 341 Q 322 349 330 349 L 608 349 Q 616 349 616 357 L 616 409" fill="none" stroke="#d97706" stroke-width="2.2" marker-end="url(#arrAmber)"/>
+
+  <!-- Tiny clean halo gap where dashed FK arrow crosses amber gutter wire -->
+  <circle cx="337" cy="349" r="5" fill="#f4f7fa"/>
+
+  <!-- 6. Robot FK (optional scale gate) -> CUDA Post (routed cleanly through gutter x=337 -> channel y=331 -> enters CUDA Post bottom x=747) -->
+  <path d="M 276 490 L 329 490 Q 337 490 337 482 L 337 339 Q 337 331 345 331 L 739 331 Q 747 331 747 323 L 747 303" fill="none" stroke="#4f46e5" stroke-width="2.0" stroke-dasharray="5,4" marker-end="url(#arrIndigo)"/>
+
+  <!-- Inline crisp pills on the two horizontal gutter channels -->
+  <rect x="444" y="340" width="90" height="17" rx="8.5" fill="#fffbeb" stroke="#fcd34d" stroke-width="1"/>
+  <text x="489" y="351.8" text-anchor="middle" class="wire" fill="#b45309">0.5 fps RGB</text>
+
+  <rect x="572" y="322" width="114" height="17" rx="8.5" fill="#eef2ff" stroke="#a5b4fc" stroke-width="1"/>
+  <text x="629" y="333.8" text-anchor="middle" class="wire" fill="#3730a3">optional FK gate</text>
+
+  <!-- Internal Depth Pipeline Arrows -->
+  <path d="M 596 213 L 629 213" fill="none" stroke="#4f46e5" stroke-width="2.2" marker-end="url(#arrIndigo)"/>
+  <path d="M 860 213 L 933 213" fill="none" stroke="#059669" stroke-width="2.2" marker-end="url(#arrEmerald)"/>
+
+  <!-- Internal Subtask Pipeline Arrows -->
+  <path d="M 516 509 L 535 509" fill="none" stroke="#d97706" stroke-width="2.2" marker-end="url(#arrAmber)"/>
+  <path d="M 692 509 L 711 509" fill="none" stroke="#d97706" stroke-width="2.2" marker-end="url(#arrAmber)"/>
+
+  <!-- Subtask -> Outputs (clean rounded elbows in right gutter x=898) -->
+  <path d="M 860 478 L 890 478 Q 898 478 898 470 L 898 414 Q 898 406 906 406 L 933 406" fill="none" stroke="#059669" stroke-width="2.2" marker-end="url(#arrEmerald)"/>
+  <path d="M 860 532 L 890 532 Q 898 532 898 538 L 898 538 Q 898 544 906 544 L 933 544" fill="none" stroke="#059669" stroke-width="2.2" marker-end="url(#arrEmerald)"/>
+</svg>

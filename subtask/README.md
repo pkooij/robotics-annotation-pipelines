@@ -1,49 +1,17 @@
 # 🧠 `subtask/` — Steerable Multi-Abstraction Annotation (`Gemini 3.8 Flash 0.5fps Compact + r4r FK`)
 
-Production pipeline producing **all 7 steerable supervision layers** in strict **LeRobot v3** format (`language_persistent` + `language_events`), running on **CPU workers + Direct Google Gemini API** (zero GPUs required).
+Production pipeline producing **all 8 steerable supervision streams** in strict **LeRobot v3** format (`language_persistent` + `language_events`), running on **CPU workers + Direct Google Gemini API** (zero GPUs required).
 
 **Why `Gemini 3.8 Flash`?**
 Compared against open-weight alternatives (`GLM-5.3 Flash`), `Gemini 3.8 Flash` avoids critical errors on **left vs. right arm attribution and object identity**, while keeping token usage minimal via `0.5 fps` native video (`MEDIA_RESOLUTION_LOW`), Explicit Context Caching (shared system prefix), and compact positional JSON expanded deterministically on CPU.
 
 ---
 
-## 🎨 Architecture: Exact Inputs → Annotation Engine → 7 Exact Outputs
+## Architecture: Exact Inputs → Annotation Engine → 8 Exact Outputs
 
-```mermaid
-flowchart LR
-    classDef inp fill:#0284c7,stroke:#0369a1,stroke-width:2px,color:#ffffff,font-weight:bold
-    classDef cpu fill:#db2777,stroke:#9d174d,stroke-width:2px,color:#ffffff,font-weight:bold
-    classDef vlm fill:#f59e0b,stroke:#b45309,stroke-width:2px,color:#111827,font-weight:bold
-    classDef outP fill:#059669,stroke:#065f46,stroke-width:2px,color:#ffffff,font-weight:bold
-    classDef outE fill:#0d9488,stroke:#115e59,stroke-width:2px,color:#ffffff,font-weight:bold
-
-    subgraph IN["📥 INPUTS (Per Episode)"]
-        I1["🎥 Main-Cam RGB Video\n(main.mp4)"]:::inp
-        I2["📐 r4r Camera Poses\n(Extrinsics c2w + K)"]:::inp
-        I3["🦾 Robot FK Kinematics\n(3D EE Poses + Gripper)"]:::inp
-    end
-
-    subgraph PIPE["🧠 STEERABLE ENGINE (CPU Workers + Direct Gemini API)"]
-        K1["1. r4r_kinematics.py (CPU)\n• Gripper & Speed-Valley CUTS\n• REP-103 Atomic Motions\n• 2D/3D EE Projections & Contacts"]:::cpu
-        V1["2. Gemini 3.8 Flash (Direct API)\n• 0.5 fps Native Video (LOW)\n• Explicit Cached System Prefix\n• Ultra-Lean CUTS Prompt (~120 tok)\n• Compact Positional JSON (~210 tok)"]:::vlm
-        P1["3. Deterministic Grounding (CPU)\n• Kinematic Cut Snapping + Arm Fix\n• Plans & First-Person MEM\n• StagingValidator VQA Expansion\n• FK Contact-Anchored 2D Points"]:::cpu
-        E1["4. lerobot_export.py (CPU)\nStrict LeRobot v3 Parquet (zstd)"]:::cpu
-
-        K1 --> V1 --> P1 --> E1
-        K1 --> P1
-    end
-
-    subgraph OUT["📦 EXACT OUTPUTS (7 Layers)"]
-        OP["📝 language_persistent (camera=None)\n1. episode_task & task_aug\n2. subtasks ([start, end], arm)\n3. plans (remaining steps)\n4. memory (MEM episodic history)\n5. motion (REP-103 atomic motions)"]:::outP
-        OE["🎯 language_events (camera=images.*)\n6. vqa (2/ep: spatial / attr / count)\n7. vqa 2D Points (contact-anchored)\n8. trace (2D/3D gripper trajectories)"]:::outE
-    end
-
-    I1 --> V1
-    I2 --> K1
-    I3 --> K1
-    E1 --> OP
-    E1 --> OE
-```
+<p align="center">
+  <img src="../assets/subtask_pipeline.svg" alt="Subtask Pipeline Architecture — Steerable Multi-Abstraction Supervision" width="100%" />
+</p>
 
 ---
 

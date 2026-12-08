@@ -9,60 +9,9 @@ Production-ready, modular annotation pipelines turning raw multi-camera robot ma
 
 ## End-to-End Architecture: Exact Inputs → Pipelines → Exact Outputs
 
-```mermaid
-flowchart LR
-    classDef inp fill:#0284c7,stroke:#0369a1,stroke-width:2px,color:#ffffff,font-weight:bold
-    classDef gpu fill:#4f46e5,stroke:#3730a3,stroke-width:2px,color:#ffffff,font-weight:bold
-    classDef cpu fill:#db2777,stroke:#9d174d,stroke-width:2px,color:#ffffff,font-weight:bold
-    classDef vlm fill:#f59e0b,stroke:#b45309,stroke-width:2px,color:#111827,font-weight:bold
-    classDef outD fill:#059669,stroke:#065f46,stroke-width:2px,color:#ffffff,font-weight:bold
-    classDef outL fill:#0d9488,stroke:#115e59,stroke-width:2px,color:#ffffff,font-weight:bold
-
-    subgraph INPUTS["📥 EXACT INPUTS (Per Episode)"]
-        direction TB
-        IN_VID["🎥 Multi-Cam RGB Videos\n• Top / Head MP4\n• Left & Right Wrist MP4s"]:::inp
-        IN_POSE["📐 Calibrated r4r Poses\n• Camera Extrinsics (c2w)\n• Camera Intrinsics (K)"]:::inp
-        IN_FK["🦾 Robot FK Kinematics\n• 3D End-Effector Poses\n• Gripper Open / Close State"]:::inp
-    end
-
-    subgraph PIPELINES["⚙️ ANNOTATION PIPELINES"]
-        direction TB
-        subgraph P_DEPTH["⚡ depth/ (GPU Workers: H200 / H100 / B300)"]
-            direction LR
-            D_NET["DA3-LARGE-1.1 (392)\n+ DA3METRIC-LARGE (392)\n(BF16 · Zero-Sync RoPE)"]:::gpu
-            D_CUDA["Batched CUDA V4 Align\n+ GPU Freq Blend\n+ 1-Pass Trust & Guided"]:::gpu
-            D_NET --> D_CUDA
-        end
-
-        subgraph P_SUB["🧠 subtask/ (CPU Workers + Direct Gemini API)"]
-            direction LR
-            S_KIN["r4r Kinematics (CPU)\nCuts · REP-103 Motions\n2D/3D EE Projections"]:::cpu
-            S_VLM["Gemini 3.8 Flash API\n0.5 fps Native Video\nCached System Prefix"]:::vlm
-            S_EXP["Deterministic Grounding\nPlans · MEM · VQA\nContact-Anchored Points"]:::cpu
-            S_KIN --> S_VLM --> S_EXP
-            S_KIN --> S_EXP
-        end
-    end
-
-    subgraph OUTPUTS["📦 EXACT OUTPUTS (LeRobot v3 Ready)"]
-        direction TB
-        OUT_D["🗺️ 5 fps Metric Depth (All 3 Cams)\n• Full-Res uint16 Millimeter Maps\n• Multi-View Aligned (Meters)"]:::outD
-        OUT_P["📝 language_persistent (Parquet)\n• episode_task & task_aug\n• subtasks ([start, end], arm)\n• plans & MEM memory\n• REP-103 atomic motions"]:::outL
-        OUT_E["🎯 language_events (Parquet)\n• Spatial / Attribute / Count VQA\n• Contact-Anchored 2D VLM Points\n• 2D / 3D Gripper Traces"]:::outL
-    end
-
-    IN_VID --> D_NET
-    IN_POSE --> D_NET
-    IN_POSE --> D_CUDA
-    IN_FK --> D_CUDA
-    D_CUDA --> OUT_D
-
-    IN_VID --> S_VLM
-    IN_POSE --> S_KIN
-    IN_FK --> S_KIN
-    S_EXP --> OUT_P
-    S_EXP --> OUT_E
-```
+<p align="center">
+  <img src="./assets/architecture.svg" alt="Robotics Annotation Pipelines Architecture — Inputs, Processing & LeRobot v3 Outputs" width="100%" />
+</p>
 
 ### Inputs & Outputs at a Glance
 
