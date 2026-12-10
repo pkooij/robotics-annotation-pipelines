@@ -69,9 +69,57 @@ COMPACT_SCHEMA_ADDENDUM = """
 Example exact JSON shape:
 {"t":"pick up both white sneakers and place them inside the beige storage box","o":"s","q":5,"s":[[0.0,5.8,"a","pick up the first white sneaker from the table and place it inside the beige storage box"],[5.8,13.3,"a","pick up the second white sneaker and place it inside the beige storage box"],[13.3,18.5,"a","close the lid of the beige storage box"]],"v":[[13.3,"sp","inside","beige storage box","white sneakers"],[18.0,"at","open_closed","beige storage box","closed"]]}"""
 
+# Native Gemini v1beta responseJsonSchema for constrained JSON decoding (works alongside cachedContent).
+COMPACT_RESPONSE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "t": {"type": "string"},
+        "o": {"type": "string", "enum": ["s", "p", "f"]},
+        "q": {"type": "integer", "minimum": 1, "maximum": 5},
+        "s": {
+            "type": "array",
+            "items": {
+                "type": "array",
+                "prefixItems": [
+                    {"type": "number"},
+                    {"type": "number"},
+                    {"type": "string"},
+                    {"type": "string"},
+                ],
+                "minItems": 4,
+                "maxItems": 5,
+            },
+        },
+        "v": {
+            "type": "array",
+            "items": {
+                "type": "array",
+                "items": {"anyOf": [{"type": "number"}, {"type": "string"}, {"type": "integer"}]},
+                "minItems": 4,
+                "maxItems": 5,
+            },
+        },
+    },
+    "required": ["t", "o", "q", "s", "v"],
+}
+
+
+def _try_parse_json_dict(s: str) -> dict[str, Any] | None:
+    """Parse JSON dict with safe fallback for occasional omitted trailing array bracket(s) before '}'."""
+    for candidate in (s, s[:-1] + "]}" if s.endswith("}") else "", s[:-1] + "]]}" if s.endswith("}") else "", s + "]}"):
+        if not candidate:
+            continue
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    return None
+
 
 def extract_json_object(text: str) -> dict[str, Any]:
-    """Robustly parse a JSON object from model output (stripping markdown fences / preamble)."""
+    """Robustly parse a JSON object from model output (stripping markdown fences + trailing-bracket repair)."""
     s = text.strip()
     if s.startswith("```"):
         lines = s.splitlines()
@@ -80,12 +128,9 @@ def extract_json_object(text: str) -> dict[str, Any]:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         s = "\n".join(lines).strip()
-    try:
-        obj = json.loads(s)
-        if isinstance(obj, dict):
-            return obj
-    except json.JSONDecodeError:
-        pass
+    parsed = _try_parse_json_dict(s)
+    if parsed is not None:
+        return parsed
     # Find outermost balanced JSON object
     start = s.find("{")
     if start == -1:
@@ -110,6 +155,9 @@ def extract_json_object(text: str) -> dict[str, Any]:
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
+                    parsed = _try_parse_json_dict(s[start : i + 1])
+                    if parsed is not None:
+                        return parsed
                     return json.loads(s[start : i + 1])
     raise ValueError(f"Unterminated JSON object in output: {s[:200]}")
 

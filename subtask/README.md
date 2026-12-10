@@ -45,6 +45,7 @@ Run [`subtask/r4r_kinematics.py`](./r4r_kinematics.py) on your episode Parquet f
 
 ### 3. Run Gemini 3.8 Flash `0.5 fps Compact` Annotation
 
+**Live / Concurrent API mode:**
 ```bash
 python -m subtask.run_gemini38_05fps_compact \
   --manifest data/manifest.json \
@@ -56,7 +57,22 @@ python -m subtask.run_gemini38_05fps_compact \
   --fps 0.5
 ```
 
+**Async Batch API mode (recommended for fleet-scale runs):**
+```bash
+python -m subtask.run_gemini38_05fps_compact \
+  --manifest data/manifest.json \
+  --episodes-dir data/episodes \
+  --kinematics-dir data/r4r_derived \
+  --out-dir outputs/subtask_gemini38 \
+  --batch-mode \
+  --max-jsonl-mb 1400 \
+  --model gemini-3.8-flash \
+  --fps 0.5
+```
+
 - Automatically creates an **Explicit Context Cache** for the shared system prompt (`STATIC_SYSTEM_PREFIX + COMPACT_SCHEMA_ADDENDUM`) with exponential backoff on HTTP 429/5xx.
+- Enforces native Gemini **`responseJsonSchema`** structured JSON decoding (plus a trailing-bracket repair fallback in `extract_json_object`) to prevent malformed nested VQA arrays.
+- In `--batch-mode`, automatically splits JSONL payloads at `<= 1,400 MB` (safely below Gemini's `2 GB` Files API single-file upload cap) and submits via the Resumable Files API.
 - Resumes cleanly on restart (skips episodes already written to `--out-dir`).
 
 ### 4. Export LeRobot v3 Parquet
