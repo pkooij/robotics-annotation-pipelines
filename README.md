@@ -17,7 +17,7 @@ Production-ready, modular annotation pipelines turning raw multi-camera robot ma
 
 | Pipeline | Inputs Required | Outputs Produced |
 | :--- | :--- | :--- |
-| **`depth/`** | Multi-cam RGB videos (all available calibrated cams), calibrated `r4r` camera extrinsics (`c2w`) & intrinsics (`K`), optional 3D FK end-effector poses | Full-resolution **5 fps metric depth streams** stored natively for LeRobot ([PR #5664](https://github.com/huggingface/lerobot/pull/5664)) as **Lossless FFV1 16-bit MP4 (`gray16le`, `g=1`, `slices=16`, `uint16` mm)** for every camera, aligned in shared metric 3D space |
+| **`depth/`** | Multi-cam RGB videos (all available calibrated cams), calibrated `r4r` camera extrinsics (`c2w`) & intrinsics (`K`), optional 3D FK end-effector poses | Full-resolution **5 fps metric depth streams** stored natively in LeRobot v3 format as **Lossless FFV1 v3 16-bit MP4 (`-level 3 -g 1 -coder 0 -context 0 -slices 4 -pix_fmt gray16le +faststart`, `uint16` mm)** for every camera, aligned in shared metric 3D space |
 | **`subtask/`** | Main-camera RGB video (`main.mp4`), calibrated `r4r` camera poses + 3D robot FK end-effector poses & gripper state | Strict LeRobot v3 Parquet (`meta/tasks.parquet`, `language_persistent`, `language_events`): **Episode Task**, **Subtasks**, **Plans**, **MEM Memory**, **REP-103 Atomic Motions**, **2 Structured VQA items/ep**, **Contact-Anchored 2D VLM Points**, and **2D/3D Gripper Traces** |
 
 ---
@@ -82,8 +82,8 @@ depths, profile = annotate_clip_5fps_v4_turbo(
     fuse_passes=2,    # 4-DoF tilt + exposure-compensated bidirectional fusion
     res=392,
 )
-# Lossless FFV1 gray16le MP4 (g=1, slices=16, uint16 mm — huggingface/lerobot#5664 default)
-save_depth_ffv1_lerobot(depths, Path("outputs/ep_000001_depth"), fps=5.0, slices=16, gop=1)
+# Lossless FFV1 v3 gray16le MP4 (-level 3 -g 1 -coder 0 -context 0 -slices 4 +faststart, uint16 mm)
+save_depth_ffv1_lerobot(depths, Path("outputs/ep_000001_depth"), fps=5.0)
 ```
 
 #### Running on Hugging Face Jobs (`h200` / `h200x8`)

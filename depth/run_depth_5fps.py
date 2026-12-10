@@ -350,9 +350,12 @@ def annotate_clip_5fps_v4_turbo(
     }
 
 
-# LeRobot native DepthEncoderConfig constants (huggingface/lerobot#5664 — lossless FFV1 gray16le default!)
-LEROBOT_FFV1_DEFAULT_SLICES = 16
+# LeRobot v3 + Viewer FFV1 v3 lossless depth defaults (`-c:v ffv1 -level 3 -g 1 -coder 0 -context 0 -slices 4 -pix_fmt gray16le +faststart`)
+LEROBOT_FFV1_DEFAULT_LEVEL = 3
 LEROBOT_FFV1_DEFAULT_GOP = 1
+LEROBOT_FFV1_DEFAULT_CODER = 0
+LEROBOT_FFV1_DEFAULT_CONTEXT = 0
+LEROBOT_FFV1_DEFAULT_SLICES = 4
 
 # Legacy 12-bit HEVC quantization constants (`legacy_depth_encoder()` in lerobot#5664)
 LEROBOT_DEPTH_QMAX = 4095
@@ -373,19 +376,30 @@ def save_depth_ffv1_lerobot(
     depths: dict[str, list[np.ndarray]],
     out_dir: Path,
     fps: float = 5.0,
-    slices: int = LEROBOT_FFV1_DEFAULT_SLICES,
+    level: int = LEROBOT_FFV1_DEFAULT_LEVEL,
     gop: int = LEROBOT_FFV1_DEFAULT_GOP,
+    coder: int = LEROBOT_FFV1_DEFAULT_CODER,
+    context: int = LEROBOT_FFV1_DEFAULT_CONTEXT,
+    slices: int = LEROBOT_FFV1_DEFAULT_SLICES,
 ) -> dict[str, dict[str, Any]]:
-    """Save 5 fps depth streams losslessly per huggingface/lerobot#5664 (`ffv1`, `gray16le`, `g=1`, `slices=16`).
+    """Save 5 fps depth streams losslessly as FFV1 v3 `gray16le` MP4 with `+faststart`.
 
-    Stores uint16 millimetres losslessly inside `.mp4` (requires PyAV >= 16 / FFmpeg 8, or falls back
-    to ffmpeg `-strict -2` for FFV1-in-MP4). On smooth DA3 predicted depth, FFV1 `gray16le` achieves
-    ~29x compression (virtually identical file size to 12-bit HEVC), ~7.5x faster encode, ~4.4x faster
-    random-access decode (every frame is a keyframe via `g=1`), zero clipping beyond 10 m, and exact
-    uint16 mm preservation (+/-0.5 mm rounding from float32 metres).
+    Exact codec configuration:
+        `-c:v ffv1 -level 3 -g 1 -coder 0 -context 0 -slices 4 -pix_fmt gray16le -movflags +faststart`
+
+    Stores uint16 millimetres (`0` = invalid/missing, `1..65535` = `0.001..65.535 m`) losslessly inside
+    `.mp4` (requires PyAV >= 16 / FFmpeg 8, or falls back to ffmpeg `-strict -2` for FFV1-in-MP4).
+    Also writes LeRobot v3 `meta/info.json`-compatible feature metadata (`depth_video_info.json`)
+    including `video.extra_options`, `video.faststart`, `is_depth_map`, and `depth_unit`.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     meta_out: dict[str, dict[str, Any]] = {}
+    extra_opts = {
+        "level": int(level),
+        "coder": int(coder),
+        "context": int(context),
+        "slices": int(slices),
+    }
 
     use_pyav = False
     try:
@@ -404,14 +418,14 @@ def save_depth_ffv1_lerobot(
         if use_pyav and av is not None:
             try:
                 from fractions import Fraction
-                with av.open(str(mp4_path), mode="w") as container:
+                with av.open(str(mp4_path), mode="w", options={"movflags": "+faststart"}) as container:
                     fps_frac = Fraction(fps).limit_denominator(1000)
                     stream = container.add_stream("ffv1", rate=fps_frac)
                     stream.width = W
                     stream.height = H
                     stream.pix_fmt = "gray16le"
                     stream.gop_size = int(gop)
-                    stream.options = {"slices": str(slices)}
+                    stream.options = {k: str(v) for k, v in extra_opts.items()}
                     for d in d_list:
                         u16 = depth_meters_to_uint16_mm(d)
                         frame = av.VideoFrame.from_ndarray(u16, format="gray16le")
@@ -427,8 +441,16 @@ def save_depth_ffv1_lerobot(
             cmd = [
                 "ffmpeg", "-y", "-loglevel", "error",
                 "-f", "rawvideo", "-pix_fmt", "gray16le", "-s", f"{W}x{H}", "-r", f"{fps:.3f}", "-i", "-",
-                "-c:v", "ffv1", "-pix_fmt", "gray16le", "-g", str(gop), "-slices", str(slices),
-                "-strict", "-2", "-movflags", "+faststart", str(mp4_path),
+                "-c:v", "ffv1",
+                "-level", str(level),
+                "-g", str(gop),
+                "-coder", str(coder),
+                "-context", str(context),
+                "-slices", str(slices),
+                "-pix_fmt", "gray16le",
+                "-strict", "-2",
+                "-movflags", "+faststart",
+                str(mp4_path),
             ]
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
             assert proc.stdin is not None
@@ -438,19 +460,37 @@ def save_depth_ffv1_lerobot(
             proc.stdin.close()
             ret = proc.wait(timeout=120)
             if ret != 0:
-                raise RuntimeError(f"ffmpeg FFV1 gray16le encode failed for {cn} (exit={ret})")
+                raise RuntimeError(f"ffmpeg FFV1 v3 gray16le encode failed for {cn} (exit={ret})")
 
-        # Metadata matches LeRobot PR #5664 DepthEncoderConfig (quantization params unset for 16-bit lossless)
+        # Exact LeRobot v3 `meta/info.json` feature descriptor for `observation.images.<cam>_depth`
         meta_out[cn] = {
             "path": str(mp4_path),
-            "is_depth_map": True,
-            "video.codec": "ffv1",
-            "video.pix_fmt": "gray16le",
-            "video.fps": fps,
-            "video.g": int(gop),
-            "video.slices": int(slices),
-            "video.depth_unit": "mm",
             "size_kb": round(mp4_path.stat().st_size / 1024.0, 2),
+            "lerobot_feature": {
+                "dtype": "video",
+                "shape": [int(H), int(W), 1],
+                "names": ["height", "width", "channel"],
+                "info": {
+                    "video.height": int(H),
+                    "video.width": int(W),
+                    "video.codec": "ffv1",
+                    "video.pix_fmt": "gray16le",
+                    "video.fps": int(fps) if float(fps).is_integer() else float(fps),
+                    "video.channels": 1,
+                    "has_audio": False,
+                    "video.g": int(gop),
+                    "video.crf": None,
+                    "video.preset": None,
+                    "video.fast_decode": None,
+                    "video.video_backend": "pyav",
+                    "video.extra_options": extra_opts,
+                    "video.faststart": True,
+                    "is_depth_map": True,
+                    "depth_unit": "mm",
+                    "video.output_unit": "m",
+                    "invalid_code": 0,
+                },
+            },
         }
     (out_dir / "depth_video_info.json").write_text(json.dumps(meta_out, indent=2))
     return meta_out
@@ -542,8 +582,8 @@ def main() -> None:
     ap.add_argument("--clip-npz", type=Path, help="Optional local clip bundle (or use --smoke-test).")
     ap.add_argument("--out-dir", type=Path, default=Path("outputs/depth_5fps"))
     ap.add_argument("--fuse-passes", type=int, default=2, choices=[1, 2], help="2 = Production Champion (4-DoF Tilt + Bidir PropGate), 1 = Fast 1-Pass")
-    ap.add_argument("--format", type=str, default="ffv1", choices=["ffv1", "png16", "hevc12"], help="ffv1 = LeRobot PR #5664 lossless FFV1 gray16le MP4 (default), png16 = 16-bit PNGs, hevc12 = legacy 12-bit HEVC")
-    ap.add_argument("--slices", type=int, default=LEROBOT_FFV1_DEFAULT_SLICES, help="FFV1 slice count for multithreaded encode/decode (default: 16)")
+    ap.add_argument("--format", type=str, default="ffv1", choices=["ffv1", "png16", "hevc12"], help="ffv1 = Lossless FFV1 v3 gray16le MP4 +faststart (default), png16 = 16-bit PNGs, hevc12 = legacy 12-bit HEVC")
+    ap.add_argument("--slices", type=int, default=LEROBOT_FFV1_DEFAULT_SLICES, help="FFV1 slice count (default: 4)")
     ap.add_argument("--crf", type=int, default=16, help="HEVC CRF when using legacy --format hevc12 (default: 16)")
     ap.add_argument("--gop", type=int, default=LEROBOT_FFV1_DEFAULT_GOP, help="GOP length (default: 1 for FFV1 intra-only random access)")
     ap.add_argument("--smoke-test", action="store_true", help="Run a synthetic 3-cam 18-frame CUDA smoke test.")
