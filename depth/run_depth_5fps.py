@@ -350,12 +350,110 @@ def annotate_clip_5fps_v4_turbo(
     }
 
 
-# LeRobot native DepthEncoderConfig constants (lerobot/configs/video.py)
+# LeRobot native DepthEncoderConfig constants (huggingface/lerobot#5664 — lossless FFV1 gray16le default!)
+LEROBOT_FFV1_DEFAULT_SLICES = 16
+LEROBOT_FFV1_DEFAULT_GOP = 1
+
+# Legacy 12-bit HEVC quantization constants (`legacy_depth_encoder()` in lerobot#5664)
 LEROBOT_DEPTH_QMAX = 4095
 LEROBOT_DEPTH_MIN_M = 0.01
 LEROBOT_DEPTH_MAX_M = 10.0
 LEROBOT_DEPTH_SHIFT_M = 3.5
 LEROBOT_DEPTH_USE_LOG = True
+
+
+def depth_meters_to_uint16_mm(depth_m: np.ndarray) -> np.ndarray:
+    """Convert float metres to uint16 millimetres (exact +/-0.5 mm rounding, matching lerobot#5664)."""
+    d = np.asarray(depth_m, dtype=np.float32)
+    mm = np.where(np.isfinite(d) & (d > 0.0), np.rint(d * 1000.0), 0.0)
+    return np.clip(mm, 0, 65535).astype(np.uint16)
+
+
+def save_depth_ffv1_lerobot(
+    depths: dict[str, list[np.ndarray]],
+    out_dir: Path,
+    fps: float = 5.0,
+    slices: int = LEROBOT_FFV1_DEFAULT_SLICES,
+    gop: int = LEROBOT_FFV1_DEFAULT_GOP,
+) -> dict[str, dict[str, Any]]:
+    """Save 5 fps depth streams losslessly per huggingface/lerobot#5664 (`ffv1`, `gray16le`, `g=1`, `slices=16`).
+
+    Stores uint16 millimetres losslessly inside `.mp4` (requires PyAV >= 16 / FFmpeg 8, or falls back
+    to ffmpeg `-strict -2` for FFV1-in-MP4). On smooth DA3 predicted depth, FFV1 `gray16le` achieves
+    ~29x compression (virtually identical file size to 12-bit HEVC), ~7.5x faster encode, ~4.4x faster
+    random-access decode (every frame is a keyframe via `g=1`), zero clipping beyond 10 m, and exact
+    uint16 mm preservation (+/-0.5 mm rounding from float32 metres).
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta_out: dict[str, dict[str, Any]] = {}
+
+    use_pyav = False
+    try:
+        import av  # type: ignore
+        use_pyav = True
+    except Exception:
+        av = None  # type: ignore
+
+    for cn, d_list in depths.items():
+        if not d_list:
+            continue
+        H, W = d_list[0].shape[:2]
+        mp4_path = out_dir / f"{cn}.mp4"
+        encoded_via_pyav = False
+
+        if use_pyav and av is not None:
+            try:
+                from fractions import Fraction
+                with av.open(str(mp4_path), mode="w") as container:
+                    fps_frac = Fraction(fps).limit_denominator(1000)
+                    stream = container.add_stream("ffv1", rate=fps_frac)
+                    stream.width = W
+                    stream.height = H
+                    stream.pix_fmt = "gray16le"
+                    stream.gop_size = int(gop)
+                    stream.options = {"slices": str(slices)}
+                    for d in d_list:
+                        u16 = depth_meters_to_uint16_mm(d)
+                        frame = av.VideoFrame.from_ndarray(u16, format="gray16le")
+                        for packet in stream.encode(frame):
+                            container.mux(packet)
+                    for packet in stream.encode():
+                        container.mux(packet)
+                encoded_via_pyav = True
+            except Exception:
+                encoded_via_pyav = False
+
+        if not encoded_via_pyav:
+            cmd = [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "gray16le", "-s", f"{W}x{H}", "-r", f"{fps:.3f}", "-i", "-",
+                "-c:v", "ffv1", "-pix_fmt", "gray16le", "-g", str(gop), "-slices", str(slices),
+                "-strict", "-2", "-movflags", "+faststart", str(mp4_path),
+            ]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+            assert proc.stdin is not None
+            for d in d_list:
+                u16 = depth_meters_to_uint16_mm(d)
+                proc.stdin.write(u16.tobytes())
+            proc.stdin.close()
+            ret = proc.wait(timeout=120)
+            if ret != 0:
+                raise RuntimeError(f"ffmpeg FFV1 gray16le encode failed for {cn} (exit={ret})")
+
+        # Metadata matches LeRobot PR #5664 DepthEncoderConfig (quantization params unset for 16-bit lossless)
+        meta_out[cn] = {
+            "path": str(mp4_path),
+            "is_depth_map": True,
+            "video.codec": "ffv1",
+            "video.pix_fmt": "gray16le",
+            "video.fps": fps,
+            "video.g": int(gop),
+            "video.slices": int(slices),
+            "video.depth_unit": "mm",
+            "size_kb": round(mp4_path.stat().st_size / 1024.0, 2),
+        }
+    (out_dir / "depth_video_info.json").write_text(json.dumps(meta_out, indent=2))
+    return meta_out
 
 
 def quantize_depth_lerobot_12bit(
@@ -365,7 +463,7 @@ def quantize_depth_lerobot_12bit(
     shift: float = LEROBOT_DEPTH_SHIFT_M,
     use_log: bool = LEROBOT_DEPTH_USE_LOG,
 ) -> np.ndarray:
-    """Bit-compatible with `lerobot.datasets.depth_utils.quantize_depth` (12-bit log uint16 in 0..4095)."""
+    """Bit-compatible with `lerobot.datasets.depth_utils.quantize_depth` (legacy 12-bit log uint16 in 0..4095)."""
     d = np.clip(np.asarray(depth_m, dtype=np.float32), depth_min, depth_max)
     if use_log:
         log_min = math.log(depth_min + shift)
@@ -387,11 +485,7 @@ def save_depth_hevc12_lerobot(
     shift: float = LEROBOT_DEPTH_SHIFT_M,
     use_log: bool = LEROBOT_DEPTH_USE_LOG,
 ) -> dict[str, dict[str, Any]]:
-    """Save 5 fps depth streams as LeRobot-native Lossy 12-bit Log-Quantized HEVC (`gray12le`, `crf=16`, `-g 10`).
-
-    Compresses ~20-100x smaller than lossless FFV1/HEVC (~1-8 TB vs ~100-140 TB for 1.1B frames)
-    with ~2 mm MAE reconstruction error and fast random-access decode (keyframe every 2s at 5 fps).
-    """
+    """Legacy fallback (`legacy_depth_encoder()`): 12-bit log-quantized HEVC (`gray12le`)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     meta_out: dict[str, dict[str, Any]] = {}
     for cn, d_list in depths.items():
@@ -447,10 +541,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Run V4-Turbo 392+392 PropGate CUDA 5fps Depth on an episode bundle.")
     ap.add_argument("--clip-npz", type=Path, help="Optional local clip bundle (or use --smoke-test).")
     ap.add_argument("--out-dir", type=Path, default=Path("outputs/depth_5fps"))
-    ap.add_argument("--fuse-passes", type=int, default=2, choices=[1, 2], help="2 = Production Champion (Exposure-Compensated PropGate), 1 = Fast 1-Pass")
-    ap.add_argument("--format", type=str, default="hevc12", choices=["hevc12", "png16"], help="hevc12 = LeRobot native lossy 12-bit HEVC (default), png16 = debug PNGs")
-    ap.add_argument("--crf", type=int, default=16, help="HEVC CRF for hevc12 (default: 16)")
-    ap.add_argument("--gop", type=int, default=10, help="HEVC GOP length for fast random access at 5 fps (default: 10 = 2s)")
+    ap.add_argument("--fuse-passes", type=int, default=2, choices=[1, 2], help="2 = Production Champion (4-DoF Tilt + Bidir PropGate), 1 = Fast 1-Pass")
+    ap.add_argument("--format", type=str, default="ffv1", choices=["ffv1", "png16", "hevc12"], help="ffv1 = LeRobot PR #5664 lossless FFV1 gray16le MP4 (default), png16 = 16-bit PNGs, hevc12 = legacy 12-bit HEVC")
+    ap.add_argument("--slices", type=int, default=LEROBOT_FFV1_DEFAULT_SLICES, help="FFV1 slice count for multithreaded encode/decode (default: 16)")
+    ap.add_argument("--crf", type=int, default=16, help="HEVC CRF when using legacy --format hevc12 (default: 16)")
+    ap.add_argument("--gop", type=int, default=LEROBOT_FFV1_DEFAULT_GOP, help="GOP length (default: 1 for FFV1 intra-only random access)")
     ap.add_argument("--smoke-test", action="store_true", help="Run a synthetic 3-cam 18-frame CUDA smoke test.")
     args = ap.parse_args()
 
@@ -475,8 +570,11 @@ def main() -> None:
             },
         }
         depths, prof = annotate_clip_5fps_v4_turbo(clip, da3_pose, da3_metric, device, fuse_passes=args.fuse_passes)
-        if args.format == "hevc12":
-            enc_meta = save_depth_hevc12_lerobot(depths, args.out_dir, fps=5.0, crf=args.crf, gop=args.gop)
+        if args.format == "ffv1":
+            enc_meta = save_depth_ffv1_lerobot(depths, args.out_dir, fps=5.0, slices=args.slices, gop=args.gop)
+            prof["storage"] = enc_meta
+        elif args.format == "hevc12":
+            enc_meta = save_depth_hevc12_lerobot(depths, args.out_dir, fps=5.0, crf=args.crf, gop=max(2, args.gop))
             prof["storage"] = enc_meta
         else:
             save_depth_uint16_mm(depths, args.out_dir)

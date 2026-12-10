@@ -17,7 +17,7 @@ Production-ready, modular annotation pipelines turning raw multi-camera robot ma
 
 | Pipeline | Inputs Required | Outputs Produced |
 | :--- | :--- | :--- |
-| **`depth/`** | Multi-cam RGB videos (all available calibrated cams), calibrated `r4r` camera extrinsics (`c2w`) & intrinsics (`K`), optional 3D FK end-effector poses | Full-resolution **5 fps metric depth streams** stored natively for LeRobot as **Lossy 12-bit Log-Quantized HEVC (`gray12le`, `crf=16`, `-g 10`)** for every camera, aligned in shared metric 3D space |
+| **`depth/`** | Multi-cam RGB videos (all available calibrated cams), calibrated `r4r` camera extrinsics (`c2w`) & intrinsics (`K`), optional 3D FK end-effector poses | Full-resolution **5 fps metric depth streams** stored natively for LeRobot ([PR #5664](https://github.com/huggingface/lerobot/pull/5664)) as **Lossless FFV1 16-bit MP4 (`gray16le`, `g=1`, `slices=16`, `uint16` mm)** for every camera, aligned in shared metric 3D space |
 | **`subtask/`** | Main-camera RGB video (`main.mp4`), calibrated `r4r` camera poses + 3D robot FK end-effector poses & gripper state | Strict LeRobot v3 Parquet (`meta/tasks.parquet`, `language_persistent`, `language_events`): **Episode Task**, **Subtasks**, **Plans**, **MEM Memory**, **REP-103 Atomic Motions**, **2 Structured VQA items/ep**, **Contact-Anchored 2D VLM Points**, and **2D/3D Gripper Traces** |
 
 ---
@@ -60,7 +60,7 @@ python -m depth.run_depth_5fps \
 
 #### Running on a Multi-GPU Cluster / Slurm Shard Worker
 
-Import `load_v4_turbo_models`, `annotate_clip_5fps_v4_turbo`, and `save_depth_hevc12_lerobot` from [`depth/run_depth_5fps.py`](./depth/run_depth_5fps.py) inside your dataset shard worker (each worker processes episodes in 10-second streaming chunks of `50` timesteps × `3` cameras = `150` views):
+Import `load_v4_turbo_models`, `annotate_clip_5fps_v4_turbo`, and `save_depth_ffv1_lerobot` from [`depth/run_depth_5fps.py`](./depth/run_depth_5fps.py) inside your dataset shard worker (each worker processes episodes in 10-second streaming chunks of `50` timesteps × `3` cameras = `150` views):
 
 ```python
 import torch
@@ -68,7 +68,7 @@ from pathlib import Path
 from depth.run_depth_5fps import (
     load_v4_turbo_models,
     annotate_clip_5fps_v4_turbo,
-    save_depth_hevc12_lerobot,
+    save_depth_ffv1_lerobot,
 )
 
 device = torch.device("cuda")
@@ -79,10 +79,11 @@ depths, profile = annotate_clip_5fps_v4_turbo(
     clip, da3_pose, da3_metric, device,
     chunk_steps=50,   # 10s streaming chunks @ 5fps
     pose_win=6,       # 6-step x 3-cam = 18-view DA3 pose windows (batched B=4)
-    fuse_passes=1,    # 1 = PropGate Production Champion (2 = tighter multi-view)
+    fuse_passes=2,    # 4-DoF tilt + exposure-compensated bidirectional fusion
     res=392,
 )
-save_depth_hevc12_lerobot(depths, Path("outputs/ep_000001_depth"), fps=5.0, crf=16, gop=10)
+# Lossless FFV1 gray16le MP4 (g=1, slices=16, uint16 mm — huggingface/lerobot#5664 default)
+save_depth_ffv1_lerobot(depths, Path("outputs/ep_000001_depth"), fps=5.0, slices=16, gop=1)
 ```
 
 #### Running on Hugging Face Jobs (`h200` / `h200x8`)

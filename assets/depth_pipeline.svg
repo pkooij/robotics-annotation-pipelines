@@ -120,7 +120,7 @@
   <text x="1002" y="138" class="wtitle">5 fps Metric Depth</text>
   <text x="1002" y="157.0" class="wbody">• Full-res depth maps</text>
   <text x="1002" y="173.5" class="wbody">• All 3 cameras</text>
-  <text x="1002" y="190.0" class="wbody">• 12-bit HEVC (crf=16)</text>
+  <text x="1002" y="190.0" class="wbody">• Lossless FFV1 (gray16le)</text>
   <text x="1002" y="206.5" class="wbody">• Shared 3D meters</text>
   <text x="1002" y="223.0" class="wbody">• 221.9 mm real MAE</text>
   <text x="1002" y="239.5" class="wbody">• 3D point cloud ready</text>
