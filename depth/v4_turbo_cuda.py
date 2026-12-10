@@ -906,14 +906,15 @@ def stitch_pose_windows_cuda(
     cam_names: list[str],
     prev_raw_last: dict[str, torch.Tensor] | None = None,
     metric_chunk: dict[str, torch.Tensor] | None = None,
-    metric_to_pose_ratio: float | None = None,
+    metric_to_pose_ratio: dict[str, float] | float | None = None,
     tether_w: float = 0.12,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None, dict[str, torch.Tensor]]:
-    """Continuously stitch 1-frame overlapping DA3-LARGE-1.1 windows in one rigid multi-camera scale.
+    """Continuously stitch 1-frame overlapping DA3-LARGE-1.1 windows with PER-CAMERA overlap scale matching.
 
-    Eliminates 1.2s window-boundary scale jumps AND prevents single-window scale collapse
-    by matching each window's shared overlap frame (frame 0) to the previous window's last
-    frame across all cameras, with a gentle log-space tether to the drift-free DA3METRIC prior.
+    Matches each camera `cn`'s shared overlap frame (frame 0) independently to `cur_prev[cn]` (with a
+    per-camera log-space tether to drift-free DA3METRIC). Per-camera stitching prevents 2 wrist cameras
+    from outvoting 1 head camera when DA3's relative head-vs-wrist scale shifts between a 60s calibration
+    window and a 1.2s streaming window (eliminating ~15cm head-table offsets on OpenNeoData!).
     """
     has_conf = (pose_outs[0][1] is not None)
     stitched_d: dict[str, list[torch.Tensor]] = {cn: [] for cn in cam_names}
@@ -924,37 +925,37 @@ def stitch_pose_windows_cuda(
     for wi, (d_win, c_win) in enumerate(pose_outs):
         k_start, k_end = win_keep_ranges[wi]
         n_emit = k_end - k_start
-        scale_w = 1.0
 
+        # Compute per-camera overlap scale (falling back to global median only if a cam has <24 valid pixels)
+        cam_scales: dict[str, float] = {cn: 1.0 for cn in cam_names}
         if cur_prev is not None:
-            ratios = []
+            raw_ratios: dict[str, float] = {}
             for cn in cam_names:
                 dp = cur_prev[cn][::4, ::4]
                 dc = d_win[cn][0, ::4, ::4]
                 ok = (dp > 0.08) & (dp < 8.0) & (dc > 0.08) & (dc < 8.0)
                 if ok.sum() > 24:
-                    ratios.append(torch.median(dp[ok] / dc[ok]))
-            if ratios:
-                scale_w = float(torch.median(torch.stack(ratios)).clamp(0.10, 10.0).item())
-
-            # Gentle anti-random-walk tether to drift-free DA3METRIC prior (prevents slow 60s drift)
-            if metric_chunk is not None and metric_to_pose_ratio is not None and tether_w > 0.0 and n_emit > 0:
-                m_ratios = []
-                for cn in cam_names:
-                    dm_sl = metric_chunk[cn][emit_offset : emit_offset + n_emit, ::4, ::4]
-                    dc_sl = d_win[cn][k_start:k_end, ::4, ::4] * scale_w
-                    if dm_sl.shape == dc_sl.shape:
-                        ok = (dm_sl > 0.10) & (dm_sl < 8.0) & (dc_sl > 0.10) & (dc_sl < 8.0)
-                        if ok.sum() > 32:
-                            m_ratios.append(torch.median((dm_sl[ok] * metric_to_pose_ratio) / dc_sl[ok]))
-                if m_ratios:
-                    r_met = float(torch.median(torch.stack(m_ratios)).clamp(0.45, 2.20).item())
-                    tether = math.exp(tether_w * max(-0.35, min(0.35, math.log(max(1e-3, r_met)))))
-                    scale_w = max(0.08, min(12.0, scale_w * tether))
+                    raw_ratios[cn] = float(torch.median(dp[ok] / dc[ok]).clamp(0.10, 10.0).item())
+            fallback_s = float(np.median(list(raw_ratios.values()))) if raw_ratios else 1.0
+            for cn in cam_names:
+                sc = raw_ratios.get(cn, fallback_s)
+                # Gentle per-camera anti-random-walk tether to drift-free DA3METRIC prior
+                if metric_chunk is not None and metric_to_pose_ratio is not None and tether_w > 0.0 and n_emit > 0:
+                    m2p = metric_to_pose_ratio.get(cn) if isinstance(metric_to_pose_ratio, dict) else metric_to_pose_ratio
+                    if m2p is not None:
+                        dm_sl = metric_chunk[cn][emit_offset : emit_offset + n_emit, ::4, ::4]
+                        dc_sl = d_win[cn][k_start:k_end, ::4, ::4] * sc
+                        if dm_sl.shape == dc_sl.shape:
+                            ok = (dm_sl > 0.10) & (dm_sl < 8.0) & (dc_sl > 0.10) & (dc_sl < 8.0)
+                            if ok.sum() > 32:
+                                r_met = float(torch.median((dm_sl[ok] * float(m2p)) / dc_sl[ok]).clamp(0.45, 2.20).item())
+                                tether = math.exp(tether_w * max(-0.35, min(0.35, math.log(max(1e-3, r_met)))))
+                                sc = max(0.08, min(12.0, sc * tether))
+                cam_scales[cn] = sc
 
         new_prev: dict[str, torch.Tensor] = {}
         for cn in cam_names:
-            dw_s = (d_win[cn] * scale_w).clamp(0.04, 15.0)
+            dw_s = (d_win[cn] * cam_scales[cn]).clamp(0.04, 15.0)
             new_prev[cn] = dw_s[k_end - 1].detach()
             stitched_d[cn].append(dw_s[k_start:k_end])
             if has_conf and c_win is not None:

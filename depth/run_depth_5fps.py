@@ -126,7 +126,7 @@ def annotate_clip_5fps_v4_turbo(
     # Episode-persistent temporal scale-lock state (eliminates 1.2s window & 10s chunk scale jumps)
     prev_raw_last: dict[str, torch.Tensor] | None = None
     ep_align_meta: dict[str, Any] | None = None
-    metric_to_pose_ratio: float | None = None
+    metric_to_pose_ratio: dict[str, float] | None = None
     bg_ref: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None
     prev_halo_d: dict[str, torch.Tensor] | None = None
     prev_halo_i: dict[str, torch.Tensor] | None = None
@@ -176,14 +176,14 @@ def annotate_clip_5fps_v4_turbo(
             exp_comp=True, enable_tilt=True,
         )
         prev_raw_last = {cn: cal_pose_d[cn][0].detach() for cn in cam_names}
-        ratios_m2p = []
+        ratios_m2p: dict[str, float] = {}
         for cn in cam_names:
             dl_s, dm_s = cal_pose_d[cn][:, ::4, ::4], cal_dM[cn][:, ::4, ::4]
             ok = (dl_s > 0.10) & (dl_s < 8.0) & (dm_s > 0.10) & (dm_s < 8.0)
             if ok.sum() > 64:
-                ratios_m2p.append(torch.median(dl_s[ok] / dm_s[ok]))
+                ratios_m2p[cn] = float(torch.median(dl_s[ok] / dm_s[ok]).clamp(0.15, 6.0).item())
         if ratios_m2p:
-            metric_to_pose_ratio = float(torch.median(torch.stack(ratios_m2p)).clamp(0.15, 6.0).item())
+            metric_to_pose_ratio = ratios_m2p
         torch.cuda.synchronize()
         t_al += time.perf_counter() - tc0
 
@@ -251,15 +251,15 @@ def annotate_clip_5fps_v4_turbo(
                 tether_w=0.12,
             )
             if metric_to_pose_ratio is None:
-                ratios_m2p = []
+                ratios_m2p_c: dict[str, float] = {}
                 for cn in cam_names:
                     dl_s = dL_chunk[cn][:, ::4, ::4]
                     dm_s = dM_chunk[cn][:, ::4, ::4]
                     ok = (dl_s > 0.10) & (dl_s < 8.0) & (dm_s > 0.10) & (dm_s < 8.0)
                     if ok.sum() > 64:
-                        ratios_m2p.append(torch.median(dl_s[ok] / dm_s[ok]))
-                if ratios_m2p:
-                    metric_to_pose_ratio = float(torch.median(torch.stack(ratios_m2p)).clamp(0.15, 6.0).item())
+                        ratios_m2p_c[cn] = float(torch.median(dl_s[ok] / dm_s[ok]).clamp(0.15, 6.0).item())
+                if ratios_m2p_c:
+                    metric_to_pose_ratio = ratios_m2p_c
             torch.cuda.synchronize()
             t_pose += time.perf_counter() - t0
 
