@@ -137,6 +137,56 @@ def annotate_clip_5fps_v4_turbo(
     torch.cuda.synchronize()
     t_gpu_start = time.perf_counter()
 
+    # 0. Episode-Wide 6-Keyframe 4-DoF Calibration (spans full episode so alignment sees full arm/table sweep!)
+    if (not zero_parallax_single_cam) and n_steps > chunk_steps:
+        cal_idxs = sorted({0, int(round(0.20 * (n_steps - 1))), int(round(0.38 * (n_steps - 1))),
+                           int(round(0.56 * (n_steps - 1))), int(round(0.76 * (n_steps - 1))), n_steps - 1})
+        ee_all = clip.get("ee_pts") or [[] for _ in range(n_steps)]
+        cal_clip = {
+            "timestamps": [clip["timestamps"][i] for i in cal_idxs],
+            "has_fk": clip.get("has_fk", False),
+            "ee_pts": [ee_all[i] for i in cal_idxs],
+            "cams": {
+                cn: {
+                    "short": cams[cn]["short"], "hw": cams[cn]["hw"], "is_static": cams[cn]["is_static"],
+                    "frames": [cams[cn]["frames"][i] for i in cal_idxs],
+                    "c2ws": [cams[cn]["c2ws"][i] for i in cal_idxs],
+                    "Ks": [cams[cn]["Ks"][i] for i in cal_idxs],
+                }
+                for cn in cam_names
+            },
+        }
+        tc0 = time.perf_counter()
+        cal_pose_d, cal_pose_c = infer_da3_pose_turbo_gpu(
+            da3_pose, [cal_clip], res, device, use_bf16=True, ref_view_strategy="saddle_balanced", batch_clips=1,
+        )[0]
+        cal_met = infer_da3_metric_turbo_gpu(
+            da3_metric, [cal_clip], res, device, keyframe_indices=None, use_bf16=True, batch_frames=24,
+        )[0]
+        cal_dM = {cn: torch.stack([cal_met[cn][k] for k in range(len(cal_idxs))], dim=0) for cn in cam_names}
+        cal_fr = {
+            cn: torch.from_numpy(np.stack(cal_clip["cams"][cn]["frames"], axis=0).astype(np.float32)).to(device, non_blocking=True).permute(0, 3, 1, 2)
+            for cn in cam_names
+        }
+        _, ep_align_meta = align_v4_cuda_batched(
+            cal_clip, cal_pose_d, cal_fr, list(range(len(cal_idxs))), device,
+            confs_gpu=cal_pose_c, metric_prior_gpu=cal_dM, prior_weight=0.35,
+            param_mode="linear_tight", fk_weight=(2.2 if cal_clip["has_fk"] else 0.0),
+            joint_prior=True, stride=24, n_opt_steps=24, downsample_target=2,
+            exp_comp=True, enable_tilt=True,
+        )
+        prev_raw_last = {cn: cal_pose_d[cn][0].detach() for cn in cam_names}
+        ratios_m2p = []
+        for cn in cam_names:
+            dl_s, dm_s = cal_pose_d[cn][:, ::4, ::4], cal_dM[cn][:, ::4, ::4]
+            ok = (dl_s > 0.10) & (dl_s < 8.0) & (dm_s > 0.10) & (dm_s < 8.0)
+            if ok.sum() > 64:
+                ratios_m2p.append(torch.median(dl_s[ok] / dm_s[ok]))
+        if ratios_m2p:
+            metric_to_pose_ratio = float(torch.median(torch.stack(ratios_m2p)).clamp(0.15, 6.0).item())
+        torch.cuda.synchronize()
+        t_al += time.perf_counter() - tc0
+
     for c_start in range(0, n_steps, chunk_steps):
         c_end = min(n_steps, c_start + chunk_steps)
         n_c = c_end - c_start
@@ -240,11 +290,12 @@ def annotate_clip_5fps_v4_turbo(
         torch.cuda.synchronize()
         t_al += time.perf_counter() - t4
 
-        # 4. Frequency Fusion (Motion-Based Wrist LF=0.05) + PropGate Exposure-Compensated Trust Fusion + Seamless Halo Temporal + Guided Filter
+        # 4. Frequency Fusion (Multi-Cam LF=0.05) + PropGate Exp-Comp Bidirectional Trust Fusion + Seamless Halo Temporal + Guided Filter
         t6 = time.perf_counter()
         wrist_cams = detect_wrist_cams(cams)
+        w_lf_all = 0.05 if len(cam_names) >= 2 else 0.20
         d_freq = fuse_hybrid_freq_v4_cuda(
-            dL_al, dM_chunk, w_lf_detail=0.20, w_hf_detail=0.55, sigma_px=7.0,
+            dL_al, dM_chunk, w_lf_detail=w_lf_all, w_hf_detail=0.55, sigma_px=7.0,
             wrist_cams=wrist_cams, w_lf_wrist=0.05,
         )
 
@@ -270,7 +321,7 @@ def annotate_clip_5fps_v4_turbo(
             post_clip, d_in, i_in, device,
             fuse_passes=fuse_passes, blend_strength=0.60, sigma_rgb=18.0, sigma_geo_m=0.125,
             use_guided=True, prop_gate=True, far_head_boost=2.1, wrist_blend_far=0.78,
-            exp_comp=True, full_workspace_anchor=True,
+            exp_comp=True, full_workspace_anchor=True, bidir_near=True,
         )
 
         # Save 2-frame halo for seamless next-chunk temporal smoothing

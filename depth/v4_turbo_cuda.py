@@ -402,14 +402,14 @@ def _extract_fk_obs_gpu(
     fit_steps: list[int],
     min_z_m: float = 0.14,
     min_cam_ee_dist_m: float = 0.14,
-) -> list[tuple[int, int, float, float, float]]:
-    """Exact GPU-backed port of V4A extract_fk_observations_v4 (solid_p20 + border/cliff weighting, <0.3ms!)."""
+) -> list[tuple[int, int, float, float, float, float, float]]:
+    """Exact GPU-backed port of V4A extract_fk_observations_v4 (solid_p20 + border/cliff weighting + normalized coords, <0.3ms!)."""
     cams = clip["cams"]
     cam_names = list(cams.keys())
     ee_pts_all = clip.get("ee_pts")
     if not ee_pts_all:
         return []
-    obs: list[tuple[int, int, float, float, float]] = []
+    obs: list[tuple[int, int, float, float, float, float, float]] = []
     for ti in fit_steps:
         pts_t = ee_pts_all[ti]
         if not pts_t:
@@ -461,7 +461,9 @@ def _extract_fk_obs_gpu(
                     spread = float(np.percentile(v_all, 80) - np.percentile(v_all, 20))
                     if spread > 0.35 * max(0.1, z_p):
                         w *= 0.50
-                obs.append((ci, ti, z_p, z_gt, w))
+                xn = 2.0 * (u / max(1.0, float(W - 1))) - 1.0
+                yn = 2.0 * (v / max(1.0, float(H - 1))) - 1.0
+                obs.append((ci, ti, z_p, z_gt, w, xn, yn))
     return obs
 
 
@@ -481,13 +483,15 @@ def align_v4_cuda_batched(
     n_opt_steps: int = 24,
     downsample_target: int = 1,
     exp_comp: bool = True,
+    enable_tilt: bool = True,
+    tilt_reg: float = 0.55,
+    tilt_lim: float = 0.22,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """ZERO-SYNC BATCHED CUDA V4 ALIGNMENT (~6-10ms/clip vs 1,200ms unbatched & 2,500ms CPU!).
 
-    Stacks ALL camera pairs [P, N_max] into ONE single batched tensor so:
-      - ALL P pairs evaluate in 1 vectorized `F.grid_sample` call (zero Python loops!)
-      - ALL 9 coarse scales evaluate in 1 `[9*P, ...]` pass (zero sync loops!)
-      - 24 steps of cosine-decayed Adam converge to exact optimum in ~4ms!
+    Solves regularized 4-DoF per-camera alignment `D' = (s_c * D + b_c) * (1 + gx_c * x_n + gy_c * y_n)`
+    across all camera pairs in ONE batched `F.grid_sample` + exposure-compensated photometric gate
+    + V4A FK Law-3 QA gate, correcting both metric scale/shift AND textureless tabletop plane tilt.
     """
     cams = clip["cams"]
     cam_names = list(cams.keys())
@@ -534,7 +538,7 @@ def align_v4_cuda_batched(
     has_pairs = P > 0
 
     if has_pairs:
-        rays_l, da_l, rgba_l, caw_l, pvalid_l = [], [], [], [], []
+        rays_l, da_l, rgba_l, caw_l, pvalid_l, xna_l, yna_l = [], [], [], [], [], [], []
         Db_l, Ib_l, Cb_l = [], [], []
         R_l, t_l, fx_l, fy_l, cx_l, cy_l, hb_l, wb_l, ii_l, jj_l = [], [], [], [], [], [], [], [], [], []
         max_pts = 0
@@ -558,11 +562,14 @@ def align_v4_cuda_batched(
             ok = torch.isfinite(da) & (da > 0.08) & (da < 4.5)
             uf, vf = u_idx.float(), v_idx.float()
             rays = torch.stack([(uf - float(Ka[0, 2])) / float(Ka[0, 0]), (vf - float(Ka[1, 2])) / float(Ka[1, 1]), torch.ones_like(uf)], dim=-1)
+            xna = 2.0 * (uf / max(1.0, float(Wa - 1))) - 1.0
+            yna = 2.0 * (vf / max(1.0, float(Ha - 1))) - 1.0
             rgb_a = frames_gpu[ca][ti, :, v_idx, u_idx].T  # [N, 3]
             ca_w = conf_norm_gpu[ca][ti, v_idx, u_idx] if use_conf else torch.ones_like(da)
 
             max_pts = max(max_pts, int(da.shape[0]))
             rays_l.append(rays); da_l.append(da); rgba_l.append(rgb_a); caw_l.append(ca_w); pvalid_l.append(ok)
+            xna_l.append(xna); yna_l.append(yna)
 
             # Pad Db, Ib, Cb to (H_max, W_max) if heterogeneous rig (e.g. 480 -> 512)
             Db = raw_gpu[cb][tj].unsqueeze(0)          # [1, Hb, Wb]
@@ -599,6 +606,8 @@ def align_v4_cuda_batched(
         rgba_B = _pad_pts(rgba_l, 0.0)          # [P, N, 3]
         caw_B = _pad_pts(caw_l, 1.0)            # [P, N]
         pvalid_B = _pad_pts(pvalid_l, False)    # [P, N]
+        xna_B = _pad_pts(xna_l, 0.0)            # [P, N]
+        yna_B = _pad_pts(yna_l, 0.0)            # [P, N]
         n_total_B = pvalid_B.float().sum(dim=1).clamp(min=1.0)  # [P]
 
         Db_B = torch.stack(Db_l, dim=0)         # [P, 1, H_max, W_max]
@@ -627,12 +636,14 @@ def align_v4_cuda_batched(
     fk_obs = _extract_fk_obs_gpu(clip, raw_gpu, fit_steps) if fk_weight > 0.0 else []
     fk_by_cam_t = []
     for ci in range(n_cams):
-        sub = [(zp, zg, w) for (c, _t, zp, zg, w) in fk_obs if c == ci]
+        sub = [(zp, zg, w, xn, yn) for (c, _t, zp, zg, w, xn, yn) in fk_obs if c == ci]
         if sub:
             fk_by_cam_t.append((
                 torch.tensor([x[0] for x in sub], device=device, dtype=torch.float32),
                 torch.tensor([x[1] for x in sub], device=device, dtype=torch.float32),
                 torch.tensor([x[2] for x in sub], device=device, dtype=torch.float32),
+                torch.tensor([x[3] for x in sub], device=device, dtype=torch.float32),
+                torch.tensor([x[4] for x in sub], device=device, dtype=torch.float32),
             ))
         else:
             fk_by_cam_t.append(None)
@@ -659,7 +670,7 @@ def align_v4_cuda_batched(
             return s * d
         return s * d + b
 
-    def _eval_mv_batched(scales: torch.Tensor, shifts: torch.Tensor) -> torch.Tensor:
+    def _eval_mv_batched(scales: torch.Tensor, shifts: torch.Tensor, gxs: torch.Tensor, gys: torch.Tensor) -> torch.Tensor:
         """Evaluate ALL P pairs in ONE SINGLE vectorized grid_sample! ZERO loops, ZERO syncs!"""
         if not has_pairs:
             return torch.tensor(0.0, device=device)
@@ -667,8 +678,11 @@ def align_v4_cuda_batched(
         bi = shifts[ii_B].unsqueeze(1)
         sj = scales[jj_B].unsqueeze(1)
         bj = shifts[jj_B].unsqueeze(1)
+        gxi, gyi = gxs[ii_B].unsqueeze(1), gys[ii_B].unsqueeze(1)
+        gxj, gyj = gxs[jj_B].unsqueeze(1), gys[jj_B].unsqueeze(1)
 
-        za = _tx(da_B, si, bi).clamp(min=0.04)  # [P, N]
+        tilt_a = (1.0 + gxi * xna_B + gyi * yna_B).clamp(0.65, 1.45)
+        za = (_tx(da_B, si, bi) * tilt_a).clamp(min=0.04)  # [P, N]
         pts_a = rays_B * za.unsqueeze(-1)       # [P, N, 3]
         pts_b = torch.bmm(pts_a, R_B.transpose(1, 2)) + t_B  # [P, N, 3]
         zb = pts_b[..., 2]                      # [P, N]
@@ -678,6 +692,8 @@ def align_v4_cuda_batched(
         vb = fy_B * pts_b[..., 1] / zb_s + cy_B
         inb = ok & (ub >= 1.5) & (ub < wb_B - 2.5) & (vb >= 1.5) & (vb < hb_B - 2.5)
 
+        xnb = (2.0 * (ub / (wb_B - 1.0).clamp(min=1.0)) - 1.0).clamp(-1.0, 1.0)
+        ynb = (2.0 * (vb / (hb_B - 1.0).clamp(min=1.0)) - 1.0).clamp(-1.0, 1.0)
         grid = torch.stack([ub * inv_wm1 - 1.0, vb * inv_hm1 - 1.0], dim=-1).unsqueeze(1)  # [P, 1, N, 2]
         # ONE SINGLE grid_sample for Depth + RGB + Conf!
         samp = F.grid_sample(Target_B, grid, mode="bilinear", padding_mode="zeros", align_corners=True).squeeze(2)  # [P, C, N]
@@ -686,7 +702,8 @@ def align_v4_cuda_batched(
         valid = inb & (db_raw > 0.06) & (db_raw < 5.0)
         n_val = valid.float().sum(dim=1)           # [P]
 
-        zb_cal = _tx(db_raw, sj, bj)
+        tilt_b = (1.0 + gxj * xnb + gyj * ynb).clamp(0.65, 1.45)
+        zb_cal = _tx(db_raw, sj, bj) * tilt_b
         if exp_comp:
             with torch.no_grad():
                 v_f = valid.float().unsqueeze(-1)  # [P, N, 1]
@@ -714,20 +731,20 @@ def align_v4_cuda_batched(
 
     # 3. Fast coarse + refine MV scale on GPU (only 16 batched calls, ~1.5ms total!)
     best_s_mv = 1.0
+    z0 = torch.zeros(n_cams, device=device)
     if has_pairs:
         with torch.no_grad():
-            z0 = torch.zeros(n_cams, device=device)
             coarse_grid = (0.30, 0.48, 0.65, 0.82, 1.0, 1.18, 1.40, 1.70, 2.05)
-            vals_c = torch.stack([_eval_mv_batched(torch.full((n_cams,), s, device=device), z0) for s in coarse_grid])
+            vals_c = torch.stack([_eval_mv_batched(torch.full((n_cams,), s, device=device), z0, z0, z0) for s in coarse_grid])
             best_s_mv = coarse_grid[int(torch.argmin(vals_c).item())]  # ONE single sync!
             ref_grid = [float(x) for x in np.linspace(max(0.18, best_s_mv * 0.78), min(2.60, best_s_mv * 1.25), 7)]
-            vals_r = torch.stack([_eval_mv_batched(torch.full((n_cams,), s, device=device), z0) for s in ref_grid])
+            vals_r = torch.stack([_eval_mv_batched(torch.full((n_cams,), s, device=device), z0, z0, z0) for s in ref_grid])
             best_s_mv = ref_grid[int(torch.argmin(vals_r).item())]     # ONE single sync!
 
     # 4. Exact V4 Law-3 Auto-QA FK Gate
     s_fk_est: float | None = None
     if fk_obs:
-        s_fk_est = float(np.clip(np.median([zg / max(1e-3, zp) for (_c, _t, zp, zg, _w) in fk_obs]), 0.15, 3.0))
+        s_fk_est = float(np.clip(np.median([zg / max(1e-3, zp) for (_c, _t, zp, zg, _w, _xn, _yn) in fk_obs]), 0.15, 3.0))
 
     qa_ratio: float | None = None
     fk_w_eff = fk_weight
@@ -769,29 +786,40 @@ def align_v4_cuda_batched(
     elif valid_ps and not has_pairs:
         s_start = float(np.median(valid_ps))
 
+    use_tilt = bool(enable_tilt and param_mode != "pure_scale")
     s_param = torch.full((n_cams,), float(s_start), device=device, dtype=torch.float32, requires_grad=True)
     b_param = torch.zeros(n_cams, device=device, dtype=torch.float32, requires_grad=(param_mode != "pure_scale"))
+    gx_param = torch.zeros(n_cams, device=device, dtype=torch.float32, requires_grad=use_tilt)
+    gy_param = torch.zeros(n_cams, device=device, dtype=torch.float32, requires_grad=use_tilt)
     b_lim = 0.32 if param_mode == "inv_tight" else 0.14
 
     if has_pairs or (fk_w_eff > 0.0 and fk_obs) or valid_ps:
-        opt_params = [s_param] if param_mode == "pure_scale" else [s_param, b_param]
-        opt = torch.optim.Adam(opt_params, lr=0.055)
+        if param_mode == "pure_scale":
+            opt_params = [s_param]
+        elif use_tilt:
+            opt_params = [s_param, b_param, gx_param, gy_param]
+        else:
+            opt_params = [s_param, b_param]
+        opt = torch.optim.Adam(opt_params, lr=0.050)
         for step_i in range(n_opt_steps):
-            # Cosine LR decay 0.055 -> 0.005 for crisp convergence
-            lr_now = 0.005 + 0.050 * 0.5 * (1.0 + math.cos(math.pi * step_i / max(1, n_opt_steps)))
+            # Cosine LR decay 0.050 -> 0.005 for crisp convergence
+            lr_now = 0.005 + 0.045 * 0.5 * (1.0 + math.cos(math.pi * step_i / max(1, n_opt_steps)))
             for pg in opt.param_groups:
                 pg["lr"] = lr_now
             opt.zero_grad(set_to_none=True)
             s_c = s_param.clamp(0.15, 2.80)
-            b_c = b_param.clamp(-b_lim, b_lim) if param_mode != "pure_scale" else torch.zeros_like(s_c)
-            loss = _eval_mv_batched(s_c, b_c)
+            b_c = b_param.clamp(-b_lim, b_lim) if param_mode != "pure_scale" else z0
+            gx_c = gx_param.clamp(-tilt_lim, tilt_lim) if use_tilt else z0
+            gy_c = gy_param.clamp(-tilt_lim, tilt_lim) if use_tilt else z0
+            loss = _eval_mv_batched(s_c, b_c, gx_c, gy_c)
             if fk_w_eff > 0.0 and fk_obs:
                 fk_terms = []
                 for ci, tup in enumerate(fk_by_cam_t):
                     if tup is None or fk_cam_w[ci] <= 0.0:
                         continue
-                    zp, zg, wa = tup
-                    r = (_tx(zp, s_c[ci], b_c[ci]) - zg).abs()
+                    zp, zg, wa, xn, yn = tup
+                    t_f = (1.0 + gx_c[ci] * xn + gy_c[ci] * yn).clamp(0.65, 1.45) if use_tilt else 1.0
+                    r = ((_tx(zp, s_c[ci], b_c[ci]) * t_f) - zg).abs()
                     h = torch.where(r < 0.05, 0.5 * r * r / 0.05, r - 0.025)
                     fk_terms.append(fk_cam_w[ci] * (wa * h).sum() / wa.sum().clamp(min=1e-5))
                 if fk_terms:
@@ -805,16 +833,26 @@ def align_v4_cuda_batched(
                 reg = 0.015 * (log_s ** 2).mean() + 0.65 * log_s.var(unbiased=False) + 1.25 * (b_c ** 2).mean()
             else:
                 reg = 0.025 * (log_s ** 2).mean() + 0.35 * (b_c ** 2).mean()
+            if use_tilt:
+                reg = reg + tilt_reg * ((gx_c ** 2).mean() + (gy_c ** 2).mean())
             (loss + reg).backward()
             opt.step()
 
     with torch.no_grad():
         s_fin = s_param.detach().clamp(0.15, 2.80)
-        b_fin = b_param.detach().clamp(-b_lim, b_lim) if param_mode != "pure_scale" else torch.zeros(n_cams, device=device)
+        b_fin = b_param.detach().clamp(-b_lim, b_lim) if param_mode != "pure_scale" else z0
+        gx_fin = gx_param.detach().clamp(-tilt_lim, tilt_lim) if use_tilt else z0
+        gy_fin = gy_param.detach().clamp(-tilt_lim, tilt_lim) if use_tilt else z0
         aligned_gpu: dict[str, torch.Tensor] = {}
         for ci, cname in enumerate(cam_names):
             d = raw_gpu[cname]
-            aligned_gpu[cname] = _tx(d, s_fin[ci], b_fin[ci]).clamp(0.04, 12.0)
+            al = _tx(d, s_fin[ci], b_fin[ci])
+            if use_tilt:
+                H, W = d.shape[1], d.shape[2]
+                xn = torch.linspace(-1.0, 1.0, W, device=device).view(1, 1, W)
+                yn = torch.linspace(-1.0, 1.0, H, device=device).view(1, H, 1)
+                al = al * (1.0 + gx_fin[ci] * xn + gy_fin[ci] * yn).clamp(0.65, 1.45)
+            aligned_gpu[cname] = al.clamp(0.04, 12.0)
 
     return aligned_gpu, {
         "calib_status": calib_status,
@@ -822,6 +860,9 @@ def align_v4_cuda_batched(
         "s_mv": round(best_s_mv, 3),
         "s_fin": s_fin,
         "b_fin": b_fin,
+        "gx_fin": gx_fin,
+        "gy_fin": gy_fin,
+        "enable_tilt": use_tilt,
         "param_mode": param_mode,
         "cam_names": cam_names,
     }
@@ -832,9 +873,12 @@ def apply_v4_align_params_cuda(
     raw_gpu: dict[str, torch.Tensor],
     align_meta: dict[str, Any],
 ) -> dict[str, torch.Tensor]:
-    """Apply episode-locked per-camera (s_c, b_c) metric transform to a chunk (< 0.05ms on GPU!)."""
+    """Apply episode-locked per-camera 4-DoF `(s_c, b_c, gx_c, gy_c)` metric transform (< 0.05ms on GPU!)."""
     s_fin: torch.Tensor = align_meta["s_fin"]
     b_fin: torch.Tensor = align_meta["b_fin"]
+    gx_fin: torch.Tensor | None = align_meta.get("gx_fin")
+    gy_fin: torch.Tensor | None = align_meta.get("gy_fin")
+    use_tilt: bool = bool(align_meta.get("enable_tilt", False)) and (gx_fin is not None) and (gy_fin is not None)
     param_mode: str = align_meta.get("param_mode", "linear_tight")
     cam_names: list[str] = align_meta["cam_names"]
     out: dict[str, torch.Tensor] = {}
@@ -846,6 +890,11 @@ def apply_v4_align_params_cuda(
             al = s_fin[ci] * d
         else:
             al = s_fin[ci] * d + b_fin[ci]
+        if use_tilt:
+            H, W = d.shape[1], d.shape[2]
+            xn = torch.linspace(-1.0, 1.0, W, device=d.device).view(1, 1, W)
+            yn = torch.linspace(-1.0, 1.0, H, device=d.device).view(1, H, 1)
+            al = al * (1.0 + gx_fin[ci] * xn + gy_fin[ci] * yn).clamp(0.65, 1.45)
         out[cn] = al.clamp(0.04, 12.0)
     return out
 
@@ -1110,19 +1159,19 @@ def fuse_and_stabilize_v4_cuda_gpu(
     wrist_blend_far: float = 0.78,
     exp_comp: bool = True,
     full_workspace_anchor: bool = True,
+    bidir_near: bool = True,
 ) -> dict[str, list[np.ndarray]]:
-    """Run BOTH V4 PropGate Exposure-Compensated Asymmetric Cross-View Fusion AND Motion-Aware
-    Temporal + Edge-Gated Guided Filter 100% on GPU tensors, downloading ONCE at the very end.
+    """Run BOTH V4 PropGate Exposure-Compensated Distance-Aware Bidirectional Cross-View Fusion
+    AND Motion-Aware Temporal + Edge-Gated Guided Filter 100% on GPU tensors.
 
     Features:
       - Motion-based wrist detection (`detect_wrist_cams`): catches moving wrists named
         `camera_left`/`camera_right` (RoboMIND2) or `left`/`right` (MolmoAct2-YAM).
       - Per-frame covisible exposure compensation (`exp_comp=True`): subtracts per-channel
-        auto-exposure brightness gap (clamped [-55, +55]) so head & wrist cameras fuse cleanly
-        on white tables/walls even with 20-50 luma auto-exposure differences.
-      - Full-workspace head-anchors-wrist trust (`prop_gate=True`, `full_workspace_anchor=True`):
-        anchors moving wrists to the static head across BOTH near tables & far walls, cutting
-        wrist-to-head disagreement by -68% (60.1 -> 19.5 mm) and boosting <5cm inliers 45% -> 80%.
+        auto-exposure brightness gap (clamped [-55, +55]) for clean fusion on white tables/walls.
+      - Physics-based distance-aware bidirectional fusion (`bidir_near=True`): close-range wrists
+        (<0.45m) refine distant head cameras (sigma_z ~ z^2), while static head strongly anchors
+        moving wrists on mid/far surfaces (>0.55m).
     """
     cams = clip["cams"]
     cam_names = list(cams.keys())
@@ -1143,7 +1192,7 @@ def fuse_and_stabilize_v4_cuda_gpu(
         else:
             cam_trust[cn] = 0.65 if is_w else (1.35 if cams[cn]["is_static"] else 1.0)
 
-    # 1. PropGate Exposure-Compensated Trust-Weighted Cross-View Covisible Fusion on CUDA
+    # 1. PropGate Exposure-Compensated Distance-Aware Bidirectional Cross-View Fusion on CUDA
     if len(cam_names) >= 2 and fuse_passes > 0:
         for _ in range(fuse_passes):
             D_next: dict[str, torch.Tensor] = {}
@@ -1157,7 +1206,10 @@ def fuse_and_stabilize_v4_cuda_gpu(
                 Za = Da
 
                 sw = cam_trust[ca]
-                if prop_gate and is_wrist_map[ca] and full_workspace_anchor:
+                if prop_gate and is_wrist_map[ca] and bidir_near:
+                    far_a = ((Da - 0.30) / 0.28).clamp(0.0, 1.0)
+                    sw_map = sw * (1.10 - 0.38 * far_a)
+                elif prop_gate and is_wrist_map[ca] and full_workspace_anchor:
                     sw_map = torch.full_like(Da, sw * 0.72)
                 elif prop_gate and is_wrist_map[ca] and far_head_boost > 1.0:
                     far_alpha = ((Da - 0.55) / 0.50).clamp(0.0, 1.0)
@@ -1205,7 +1257,17 @@ def fuse_and_stabilize_v4_cuda_gpu(
 
                     if prop_gate:
                         sig_geo = (0.22 * db_s).clamp(min=sigma_geo_m, max=0.45)
-                        if is_wrist_map[ca] and (not is_wrist_map[cb]) and full_workspace_anchor:
+                        if is_wrist_map[ca] and (not is_wrist_map[cb]) and bidir_near:
+                            far_w = ((Da - 0.25) / 0.30).clamp(0.0, 1.0)
+                            sig_rgb_eff = 16.0
+                            trust_eff = cam_trust[cb] * (1.20 + (far_head_boost - 1.20) * far_w)
+                            blend_eff = 0.65 + (wrist_blend_far - 0.65) * far_w
+                        elif (not is_wrist_map[ca]) and is_wrist_map[cb] and bidir_near:
+                            near_f = ((0.48 - db_s) / 0.24).clamp(0.0, 1.0) * ((Da - 0.55) / 0.30).clamp(0.0, 1.0)
+                            sig_rgb_eff = 16.0
+                            trust_eff = cam_trust[cb] * (1.0 + 2.5 * near_f)
+                            blend_eff = blend_strength + 0.20 * near_f
+                        elif is_wrist_map[ca] and (not is_wrist_map[cb]) and full_workspace_anchor:
                             sig_rgb_eff = 16.0
                             trust_eff = cam_trust[cb] * far_head_boost
                             blend_eff = wrist_blend_far
