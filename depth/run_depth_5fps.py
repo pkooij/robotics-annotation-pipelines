@@ -37,11 +37,11 @@ from depth.v4_turbo_cuda import (
     apply_v4_align_params_cuda,
     build_overlap_windows,
     detect_static_cams,
+    detect_wrist_cams,
     fuse_and_stabilize_v4_cuda_gpu,
     fuse_hybrid_freq_v4_cuda,
     infer_da3_metric_turbo_gpu,
     infer_da3_pose_turbo_gpu,
-    is_wrist_camera,
     lock_static_background_scale_cuda,
     patch_rope_zero_sync,
     stitch_pose_windows_cuda,
@@ -88,7 +88,7 @@ def annotate_clip_5fps_v4_turbo(
     device: torch.device,
     chunk_steps: int = 50,
     pose_win: int = 6,
-    fuse_passes: int = 1,
+    fuse_passes: int = 2,
     res: int = 392,
 ) -> tuple[dict[str, list[np.ndarray]], dict[str, float]]:
     """Run V4-Turbo 392+392 + 1-Pass CUDA Fusion in streaming 10-second chunks (50 steps @ 5fps).
@@ -240,9 +240,9 @@ def annotate_clip_5fps_v4_turbo(
         torch.cuda.synchronize()
         t_al += time.perf_counter() - t4
 
-        # 4. Frequency Fusion (Wrist LF=0.05) + PropGate 1-Pass Trust Fusion + Seamless Halo Temporal + Guided Filter
+        # 4. Frequency Fusion (Motion-Based Wrist LF=0.05) + PropGate Exposure-Compensated Trust Fusion + Seamless Halo Temporal + Guided Filter
         t6 = time.perf_counter()
-        wrist_cams = {cn for cn in cam_names if is_wrist_camera(cn, cams[cn])}
+        wrist_cams = detect_wrist_cams(cams)
         d_freq = fuse_hybrid_freq_v4_cuda(
             dL_al, dM_chunk, w_lf_detail=0.20, w_hf_detail=0.55, sigma_px=7.0,
             wrist_cams=wrist_cams, w_lf_wrist=0.05,
@@ -269,7 +269,8 @@ def annotate_clip_5fps_v4_turbo(
         out_chunk = fuse_and_stabilize_v4_cuda_gpu(
             post_clip, d_in, i_in, device,
             fuse_passes=fuse_passes, blend_strength=0.60, sigma_rgb=18.0, sigma_geo_m=0.125,
-            use_guided=True, prop_gate=True, far_head_boost=2.0, wrist_blend_far=0.72,
+            use_guided=True, prop_gate=True, far_head_boost=2.1, wrist_blend_far=0.78,
+            exp_comp=True, full_workspace_anchor=True,
         )
 
         # Save 2-frame halo for seamless next-chunk temporal smoothing
@@ -395,7 +396,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Run V4-Turbo 392+392 PropGate CUDA 5fps Depth on an episode bundle.")
     ap.add_argument("--clip-npz", type=Path, help="Optional local clip bundle (or use --smoke-test).")
     ap.add_argument("--out-dir", type=Path, default=Path("outputs/depth_5fps"))
-    ap.add_argument("--fuse-passes", type=int, default=1, choices=[1, 2], help="1 = Production Champion (PropGate), 2 = Tighter Multi-View")
+    ap.add_argument("--fuse-passes", type=int, default=2, choices=[1, 2], help="2 = Production Champion (Exposure-Compensated PropGate), 1 = Fast 1-Pass")
     ap.add_argument("--format", type=str, default="hevc12", choices=["hevc12", "png16"], help="hevc12 = LeRobot native lossy 12-bit HEVC (default), png16 = debug PNGs")
     ap.add_argument("--crf", type=int, default=16, help="HEVC CRF for hevc12 (default: 16)")
     ap.add_argument("--gop", type=int, default=10, help="HEVC GOP length for fast random access at 5 fps (default: 10 = 2s)")
