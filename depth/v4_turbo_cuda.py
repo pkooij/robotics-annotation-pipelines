@@ -26,6 +26,16 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+try:
+    from depth.triton_kernels import (
+        TritonAlignMVEvaluator,
+        fused_propgate_pair_triton,
+        optimize_v4_align_triton,
+    )
+    _HAS_TRITON_KERNELS = True
+except Exception:
+    _HAS_TRITON_KERNELS = False
+
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
@@ -761,6 +771,7 @@ def align_v4_cuda_batched(
     enable_tilt: bool = True,
     tilt_reg: float = 0.55,
     tilt_lim: float = 0.22,
+    use_triton: bool = True,
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """ZERO-SYNC BATCHED CUDA V4 ALIGNMENT (~6-10ms/clip vs 1,200ms unbatched & 2,500ms CPU!).
 
@@ -907,8 +918,9 @@ def align_v4_cuda_batched(
         inv_wm1 = 2.0 / max(1.0, float(W_max - 1))
         inv_hm1 = 2.0 / max(1.0, float(H_max - 1))
 
-    # 2. Clean V4 FK obs & metric prior scales (GPU-only medians!)
-    fk_obs = _extract_fk_obs_gpu(clip, raw_gpu, fit_steps) if fk_weight > 0.0 else []
+    # 2. Clean V4 FK obs (skip if caller marks ee_frame_verified=False!) & metric prior scales
+    ee_frame_ok = (clip.get("ee_frame_verified", True) is not False)
+    fk_obs = _extract_fk_obs_gpu(clip, raw_gpu, fit_steps) if (fk_weight > 0.0 and ee_frame_ok) else []
     fk_by_cam_t = []
     for ci in range(n_cams):
         sub = [(zp, zg, w, xn, yn) for (c, _t, zp, zg, w, xn, yn) in fk_obs if c == ci]
@@ -1004,19 +1016,31 @@ def align_v4_cuda_batched(
         pair_loss = torch.where(n_val >= 10.0, pair_loss, torch.full_like(pair_loss, 0.5))
         return pair_loss.mean()
 
-    # 3. Fast coarse + refine MV scale on GPU (only 16 batched calls, ~1.5ms total!)
+    # 3. Fast coarse + refine MV scale on GPU (Triton fused kernel when available, else PyTorch grid_sample)
+    use_triton_opt = bool(
+        use_triton and _HAS_TRITON_KERNELS and device.type == "cuda" and ((not has_pairs) or int(da_B.shape[1]) <= 2048)
+    )
+    triton_ev = None
+    if has_pairs and use_triton_opt:
+        triton_ev = TritonAlignMVEvaluator(
+            rays_B, R_B, t_B, da_B, rgba_B, caw_B, pvalid_B, xna_B, yna_B, n_total_B,
+            Target_B, fx_B, fy_B, cx_B, cy_B, hb_B, wb_B, ii_B, jj_B, inv_wm1, inv_hm1,
+            use_conf=use_conf, exp_comp=exp_comp, param_mode=param_mode, n_cams=n_cams,
+        )
+
     best_s_mv = 1.0
     z0 = torch.zeros(n_cams, device=device)
     if has_pairs:
         with torch.no_grad():
+            eval_fn = triton_ev.eval_loss if triton_ev is not None else _eval_mv_batched
             coarse_grid = (0.30, 0.48, 0.65, 0.82, 1.0, 1.18, 1.40, 1.70, 2.05)
-            vals_c = torch.stack([_eval_mv_batched(torch.full((n_cams,), s, device=device), z0, z0, z0) for s in coarse_grid])
+            vals_c = torch.stack([eval_fn(torch.full((n_cams,), s, device=device), z0, z0, z0) for s in coarse_grid])
             best_s_mv = coarse_grid[int(torch.argmin(vals_c).item())]  # ONE single sync!
             ref_grid = [float(x) for x in np.linspace(max(0.18, best_s_mv * 0.78), min(2.60, best_s_mv * 1.25), 7)]
-            vals_r = torch.stack([_eval_mv_batched(torch.full((n_cams,), s, device=device), z0, z0, z0) for s in ref_grid])
+            vals_r = torch.stack([eval_fn(torch.full((n_cams,), s, device=device), z0, z0, z0) for s in ref_grid])
             best_s_mv = ref_grid[int(torch.argmin(vals_r).item())]     # ONE single sync!
 
-    # 4. Exact V4 Law-3 Auto-QA FK Gate
+    # 4. Strict 3-Part Law-3 Auto-QA FK Gate (rejects mismatched base-frame EE offsets!)
     s_fk_est: float | None = None
     if fk_obs:
         s_fk_est = float(np.clip(np.median([zg / max(1e-3, zp) for (_c, _t, zp, zg, _w, _xn, _yn) in fk_obs]), 0.15, 3.0))
@@ -1026,32 +1050,49 @@ def align_v4_cuda_batched(
     calib_status = "NO_MV_FK"
     if s_fk_est is not None and has_pairs:
         qa_ratio = round(s_fk_est / max(0.05, best_s_mv), 3)
+        # Check per-point relative depth residual at best_s_mv & cross-camera FK consistency
+        rel_errs = [abs(best_s_mv * zp - zg) / max(0.15, zg) for (_c, _t, zp, zg, _w, _xn, _yn) in fk_obs]
+        med_rel_err = float(np.median(rel_errs)) if rel_errs else 1.0
+        p75_rel_err = float(np.percentile(rel_errs, 75)) if rel_errs else 1.0
+        cam_fk_meds = [
+            float(torch.median(tup[1] / tup[0].clamp(min=1e-3)))
+            for tup in fk_by_cam_t
+            if tup is not None and len(tup[0]) >= 2
+        ]
+        cam_fk_spread = (max(cam_fk_meds) / max(1e-3, min(cam_fk_meds))) if len(cam_fk_meds) >= 2 else 1.0
+
         if joint_prior:
-            mv_ok = (0.80 <= best_s_mv <= 1.25)
-            if mv_ok and (qa_ratio < 0.58 or qa_ratio > 1.72):
+            mv_ok = (0.75 <= best_s_mv <= 1.35)
+            if mv_ok and (qa_ratio < 0.72 or qa_ratio > 1.38):
                 fk_w_eff = 0.0; calib_status = "AUTO_QA_FK_DISABLED"
-            elif mv_ok and (qa_ratio < 0.68 or qa_ratio > 1.48):
+            elif mv_ok and (med_rel_err > 0.22 or p75_rel_err > 0.35):
+                fk_w_eff = 0.0; calib_status = "AUTO_QA_FK_RESIDUAL_REJECTED"
+            elif mv_ok and cam_fk_spread > 1.45:
+                fk_w_eff = 0.0; calib_status = "AUTO_QA_FK_FRAME_MISMATCH"
+            elif mv_ok and (qa_ratio < 0.80 or qa_ratio > 1.25):
                 fk_w_eff = 0.50 * fk_weight; calib_status = "SOFT_GATED_FK"
             else:
                 fk_w_eff = fk_weight; calib_status = "VERIFIED_MV_FK"
         else:
-            fk_w_eff = 0.0 if (s_fk_est < 0.25 or s_fk_est > 3.5) else fk_weight
-            calib_status = "VERIFIED_PERCAM_FK" if fk_w_eff > 0 else "AUTO_QA_FK_DISABLED"
+            if (s_fk_est < 0.25 or s_fk_est > 3.5) or med_rel_err > 0.30 or cam_fk_spread > 1.55:
+                fk_w_eff = 0.0; calib_status = "AUTO_QA_FK_DISABLED"
+            else:
+                fk_w_eff = fk_weight; calib_status = "VERIFIED_PERCAM_FK"
     elif s_fk_est is not None:
         calib_status = "SINGLE_CAM_FK"
     elif has_pairs:
         calib_status = "MV_ONLY"
 
     fk_cam_w = [1.0] * n_cams
-    if joint_prior and has_pairs and fk_w_eff > 0.0 and (0.80 <= best_s_mv <= 1.25):
+    if joint_prior and has_pairs and fk_w_eff > 0.0 and (0.75 <= best_s_mv <= 1.35):
         for ci, tup in enumerate(fk_by_cam_t):
             if tup is not None and len(tup[0]) >= 2:
                 sc_fk = float(torch.median(tup[1] / tup[0].clamp(min=1e-3)))
                 rc = sc_fk / max(0.05, best_s_mv)
-                if rc < 0.58 or rc > 1.72:
+                if rc < 0.72 or rc > 1.38:
                     fk_cam_w[ci] = 0.0
 
-    # 5. Fast GPU autograd optimization (24 steps cosine-decayed Adam -> ~4ms total!)
+    # 5. Fast GPU optimization: zero-autograd Triton solver (~4-6ms, inference_mode safe!) or autograd fallback
     valid_ps = [ps for ps in prior_scales if ps is not None]
     s_start = best_s_mv
     if fk_w_eff > 0.0 and s_fk_est is not None and not has_pairs:
@@ -1062,62 +1103,102 @@ def align_v4_cuda_batched(
         s_start = float(np.median(valid_ps))
 
     use_tilt = bool(enable_tilt and param_mode != "pure_scale")
-    s_param = torch.full((n_cams,), float(s_start), device=device, dtype=torch.float32, requires_grad=True)
-    b_param = torch.zeros(n_cams, device=device, dtype=torch.float32, requires_grad=(param_mode != "pure_scale"))
-    gx_param = torch.zeros(n_cams, device=device, dtype=torch.float32, requires_grad=use_tilt)
-    gy_param = torch.zeros(n_cams, device=device, dtype=torch.float32, requires_grad=use_tilt)
     b_lim = 0.32 if param_mode == "inv_tight" else 0.14
 
     if has_pairs or (fk_w_eff > 0.0 and fk_obs) or valid_ps:
-        if param_mode == "pure_scale":
-            opt_params = [s_param]
-        elif use_tilt:
-            opt_params = [s_param, b_param, gx_param, gy_param]
+        if use_triton_opt:
+            with torch.inference_mode(False):
+                s_fin, b_fin, gx_fin, gy_fin = optimize_v4_align_triton(
+                    triton_ev, n_cams, device, s_start, param_mode, use_tilt, b_lim, tilt_lim,
+                    n_opt_steps, fk_by_cam_t, fk_cam_w, fk_w_eff, prior_scales, prior_weight,
+                    joint_prior, tilt_reg,
+                )
         else:
-            opt_params = [s_param, b_param]
-        opt = torch.optim.Adam(opt_params, lr=0.050)
-        for step_i in range(n_opt_steps):
-            # Cosine LR decay 0.050 -> 0.005 for crisp convergence
-            lr_now = 0.005 + 0.045 * 0.5 * (1.0 + math.cos(math.pi * step_i / max(1, n_opt_steps)))
-            for pg in opt.param_groups:
-                pg["lr"] = lr_now
-            opt.zero_grad(set_to_none=True)
-            s_c = s_param.clamp(0.15, 2.80)
-            b_c = b_param.clamp(-b_lim, b_lim) if param_mode != "pure_scale" else z0
-            gx_c = gx_param.clamp(-tilt_lim, tilt_lim) if use_tilt else z0
-            gy_c = gy_param.clamp(-tilt_lim, tilt_lim) if use_tilt else z0
-            loss = _eval_mv_batched(s_c, b_c, gx_c, gy_c)
-            if fk_w_eff > 0.0 and fk_obs:
-                fk_terms = []
-                for ci, tup in enumerate(fk_by_cam_t):
-                    if tup is None or fk_cam_w[ci] <= 0.0:
-                        continue
-                    zp, zg, wa, xn, yn = tup
-                    t_f = (1.0 + gx_c[ci] * xn + gy_c[ci] * yn).clamp(0.65, 1.45) if use_tilt else 1.0
-                    r = ((_tx(zp, s_c[ci], b_c[ci]) * t_f) - zg).abs()
-                    h = torch.where(r < 0.05, 0.5 * r * r / 0.05, r - 0.025)
-                    fk_terms.append(fk_cam_w[ci] * (wa * h).sum() / wa.sum().clamp(min=1e-5))
-                if fk_terms:
-                    loss = loss + fk_w_eff * torch.stack(fk_terms).mean()
-            if prior_weight > 0.0 and valid_ps:
-                p_terms = [(torch.log(s_c[ci].clamp(min=0.1) / ps)) ** 2 for ci, ps in enumerate(prior_scales) if ps is not None]
-                if p_terms:
-                    loss = loss + prior_weight * torch.stack(p_terms).mean()
-            log_s = torch.log(s_c)
-            if joint_prior:
-                reg = 0.015 * (log_s ** 2).mean() + 0.65 * log_s.var(unbiased=False) + 1.25 * (b_c ** 2).mean()
-            else:
-                reg = 0.025 * (log_s ** 2).mean() + 0.35 * (b_c ** 2).mean()
-            if use_tilt:
-                reg = reg + tilt_reg * ((gx_c ** 2).mean() + (gy_c ** 2).mean())
-            (loss + reg).backward()
-            opt.step()
+            # Explicit @torch.inference_mode() safety: exit inference_mode + enable_grad + clone prebuilt tensors!
+            with torch.inference_mode(False):
+                with torch.enable_grad():
+                    z0_g = torch.zeros(n_cams, device=device, dtype=torch.float32)
+                    if has_pairs:
+                        rays_B = rays_B.clone()
+                        da_B = da_B.clone()
+                        rgba_B = rgba_B.clone()
+                        caw_B = caw_B.clone()
+                        pvalid_B = pvalid_B.clone()
+                        xna_B = xna_B.clone()
+                        yna_B = yna_B.clone()
+                        n_total_B = n_total_B.clone()
+                        Target_B = Target_B.clone()
+                        R_B = R_B.clone()
+                        t_B = t_B.clone()
+                        fx_B = fx_B.clone()
+                        fy_B = fy_B.clone()
+                        cx_B = cx_B.clone()
+                        cy_B = cy_B.clone()
+                        hb_B = hb_B.clone()
+                        wb_B = wb_B.clone()
+                        ii_B = ii_B.clone()
+                        jj_B = jj_B.clone()
+                    fk_by_cam_g = [
+                        tuple(t.clone() for t in tup) if tup is not None else None
+                        for tup in fk_by_cam_t
+                    ]
+                    s_param = torch.full((n_cams,), float(s_start), device=device, dtype=torch.float32, requires_grad=True)
+                    b_param = torch.zeros(n_cams, device=device, dtype=torch.float32, requires_grad=(param_mode != "pure_scale"))
+                    gx_param = torch.zeros(n_cams, device=device, dtype=torch.float32, requires_grad=use_tilt)
+                    gy_param = torch.zeros(n_cams, device=device, dtype=torch.float32, requires_grad=use_tilt)
+                    if param_mode == "pure_scale":
+                        opt_params = [s_param]
+                    elif use_tilt:
+                        opt_params = [s_param, b_param, gx_param, gy_param]
+                    else:
+                        opt_params = [s_param, b_param]
+                    opt = torch.optim.Adam(opt_params, lr=0.050)
+                    for step_i in range(n_opt_steps):
+                        lr_now = 0.005 + 0.045 * 0.5 * (1.0 + math.cos(math.pi * step_i / max(1, n_opt_steps)))
+                        for pg in opt.param_groups:
+                            pg["lr"] = lr_now
+                        opt.zero_grad(set_to_none=True)
+                        s_c = s_param.clamp(0.15, 2.80)
+                        b_c = b_param.clamp(-b_lim, b_lim) if param_mode != "pure_scale" else z0_g
+                        gx_c = gx_param.clamp(-tilt_lim, tilt_lim) if use_tilt else z0_g
+                        gy_c = gy_param.clamp(-tilt_lim, tilt_lim) if use_tilt else z0_g
+                        loss = _eval_mv_batched(s_c, b_c, gx_c, gy_c)
+                        if fk_w_eff > 0.0 and fk_obs:
+                            fk_terms = []
+                            for ci, tup in enumerate(fk_by_cam_g):
+                                if tup is None or fk_cam_w[ci] <= 0.0:
+                                    continue
+                                zp, zg, wa, xn, yn = tup
+                                t_f = (1.0 + gx_c[ci] * xn + gy_c[ci] * yn).clamp(0.65, 1.45) if use_tilt else 1.0
+                                r = ((_tx(zp, s_c[ci], b_c[ci]) * t_f) - zg).abs()
+                                h = torch.where(r < 0.05, 0.5 * r * r / 0.05, r - 0.025)
+                                fk_terms.append(fk_cam_w[ci] * (wa * h).sum() / wa.sum().clamp(min=1e-5))
+                            if fk_terms:
+                                loss = loss + fk_w_eff * torch.stack(fk_terms).mean()
+                        if prior_weight > 0.0 and valid_ps:
+                            p_terms = [(torch.log(s_c[ci].clamp(min=0.1) / ps)) ** 2 for ci, ps in enumerate(prior_scales) if ps is not None]
+                            if p_terms:
+                                loss = loss + prior_weight * torch.stack(p_terms).mean()
+                        log_s = torch.log(s_c)
+                        if joint_prior:
+                            reg = 0.015 * (log_s ** 2).mean() + 0.65 * log_s.var(unbiased=False) + 1.25 * (b_c ** 2).mean()
+                        else:
+                            reg = 0.025 * (log_s ** 2).mean() + 0.35 * (b_c ** 2).mean()
+                        if use_tilt:
+                            reg = reg + tilt_reg * ((gx_c ** 2).mean() + (gy_c ** 2).mean())
+                        (loss + reg).backward()
+                        opt.step()
+                    s_fin = s_param.detach().clamp(0.15, 2.80)
+                    b_fin = b_param.detach().clamp(-b_lim, b_lim) if param_mode != "pure_scale" else z0
+                    gx_fin = gx_param.detach().clamp(-tilt_lim, tilt_lim) if use_tilt else z0
+                    gy_fin = gy_param.detach().clamp(-tilt_lim, tilt_lim) if use_tilt else z0
+    else:
+        s_fin = torch.full((n_cams,), float(s_start), device=device, dtype=torch.float32).clamp(0.15, 2.80)
+        b_fin = z0
+        gx_fin = z0
+        gy_fin = z0
 
     with torch.no_grad():
-        s_fin = s_param.detach().clamp(0.15, 2.80)
-        b_fin = b_param.detach().clamp(-b_lim, b_lim) if param_mode != "pure_scale" else z0
-        gx_fin = gx_param.detach().clamp(-tilt_lim, tilt_lim) if use_tilt else z0
-        gy_fin = gy_param.detach().clamp(-tilt_lim, tilt_lim) if use_tilt else z0
         aligned_gpu: dict[str, torch.Tensor] = {}
         for ci, cname in enumerate(cam_names):
             d = raw_gpu[cname]
@@ -1581,7 +1662,9 @@ def fuse_and_stabilize_v4_cuda_gpu(
     exp_comp: bool = True,
     full_workspace_anchor: bool = True,
     bidir_near: bool = True,
-) -> dict[str, list[np.ndarray]]:
+    return_gpu: bool = False,
+    use_triton: bool = True,
+) -> dict[str, list[np.ndarray]] | dict[str, torch.Tensor]:
     """Run BOTH V4 PropGate Exposure-Compensated Distance-Aware Bidirectional Cross-View Fusion
     AND Motion-Aware Temporal + Edge-Gated Guided Filter 100% on GPU tensors.
 
@@ -1626,21 +1709,22 @@ def fuse_and_stabilize_v4_cuda_gpu(
                     T_ba_cache[(ca, cb)] = (T_ba[:, :3, :3].contiguous(), T_ba[:, :3, 3].contiguous())
 
     # 1. PropGate Exposure-Compensated Distance-Aware Bidirectional Cross-View Fusion on CUDA
+    use_triton_pg = bool(use_triton and _HAS_TRITON_KERNELS and device.type == "cuda")
     _, _, pg_pair_fn = _get_post_kernels(device)
     if len(cam_names) >= 2 and fuse_passes > 0:
         for _ in range(fuse_passes):
-            # Pack [Db, Ib] ONCE per camera per pass (avoids (n_cams-1)x redundant 48MB copies!)
-            pack_by_cam = {cn: torch.cat([D_gpu[cn].unsqueeze(1), I_gpu[cn]], dim=1) for cn in cam_names}
+            pack_by_cam = None if use_triton_pg else {cn: torch.cat([D_gpu[cn].unsqueeze(1), I_gpu[cn]], dim=1) for cn in cam_names}
             D_next: dict[str, torch.Tensor] = {}
             for ca in cam_names:
                 Da, Ia, Ka = D_gpu[ca], I_gpu[ca], K_gpu[ca]
-                Ha, Wa = Da.shape[1], Da.shape[2]
-                ys, xs = _get_pixel_grid(Ha, Wa, device)
-                inv_fxa = (1.0 / Ka[:, 0, 0]).view(n_t, 1, 1)
-                inv_fya = (1.0 / Ka[:, 1, 1]).view(n_t, 1, 1)
-                Xa = (xs - Ka[:, 0, 2].view(n_t, 1, 1)) * (Da * inv_fxa)
-                Ya = (ys - Ka[:, 1, 2].view(n_t, 1, 1)) * (Da * inv_fya)
-                Za = Da
+                if not use_triton_pg:
+                    Ha, Wa = Da.shape[1], Da.shape[2]
+                    ys, xs = _get_pixel_grid(Ha, Wa, device)
+                    inv_fxa = (1.0 / Ka[:, 0, 0]).view(n_t, 1, 1)
+                    inv_fya = (1.0 / Ka[:, 1, 1]).view(n_t, 1, 1)
+                    Xa = (xs - Ka[:, 0, 2].view(n_t, 1, 1)) * (Da * inv_fxa)
+                    Ya = (ys - Ka[:, 1, 2].view(n_t, 1, 1)) * (Da * inv_fya)
+                    Za = Da
 
                 sw = cam_trust[ca]
                 if prop_gate and is_wrist_map[ca] and bidir_near:
@@ -1660,7 +1744,6 @@ def fuse_and_stabilize_v4_cuda_gpu(
                     if cb == ca:
                         continue
                     Db, Kb = D_gpu[cb], K_gpu[cb]
-                    Hb, Wb = Db.shape[1], Db.shape[2]
                     R, tv = T_ba_cache[(ca, cb)]
                     if not prop_gate:
                         mode_code = 5
@@ -1674,13 +1757,24 @@ def fuse_and_stabilize_v4_cuda_gpu(
                         mode_code = 4
                     else:
                         mode_code = 0
-                    dq_b, w_b = pg_pair_fn(
-                        Da, Ia, Xa, Ya, Za, pack_by_cam[cb], Kb, R, tv, Hb, Wb,
-                        mode_code, cam_trust[cb], blend_strength, sigma_rgb, sigma_geo_m,
-                        far_head_boost, wrist_blend_far, exp_comp,
-                    )
-                    acc_q.add_(dq_b)
-                    acc_w.add_(w_b)
+                    if use_triton_pg:
+                        fused_propgate_pair_triton(
+                            Da, Ia, Db, I_gpu[cb], Ka, Kb, R, tv,
+                            acc_q, acc_w,
+                            mode_code=mode_code, cam_trust_b=cam_trust[cb], blend_strength=blend_strength,
+                            sigma_rgb=sigma_rgb, sigma_geo_m=sigma_geo_m,
+                            far_head_boost=far_head_boost, wrist_blend_far=wrist_blend_far,
+                            exp_comp=exp_comp,
+                        )
+                    else:
+                        Hb, Wb = Db.shape[1], Db.shape[2]
+                        dq_b, w_b = pg_pair_fn(
+                            Da, Ia, Xa, Ya, Za, pack_by_cam[cb], Kb, R, tv, Hb, Wb,
+                            mode_code, cam_trust[cb], blend_strength, sigma_rgb, sigma_geo_m,
+                            far_head_boost, wrist_blend_far, exp_comp,
+                        )
+                        acc_q.add_(dq_b)
+                        acc_w.add_(w_b)
 
                 D_next[ca] = 1.0 / (acc_q / acc_w.clamp(min=1e-5)).clamp(0.12, 20.0)
             D_gpu = D_next
@@ -1753,6 +1847,9 @@ def fuse_and_stabilize_v4_cuda_gpu(
         if use_guided:
             D = depth_edge_gated_guided_filter_cuda(I, D, radius=4, eps=2.5e-3, edge_gate_strength=0.80)
         D_final_gpu[cn] = D
+
+    if return_gpu:
+        return D_final_gpu
 
     # Deferred batched D2H transfer (no inter-camera GPU stalls!)
     out: dict[str, list[np.ndarray]] = {}

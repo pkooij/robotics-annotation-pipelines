@@ -74,41 +74,78 @@ def patch_da3_safe_align(model_wrapper: Any) -> None:
     model_wrapper._align_to_input_extrinsics_intrinsics = types.MethodType(_safe_align, model_wrapper)
 
 
-def load_v4_turbo_models(device: torch.device) -> tuple[Any, Any]:
-    """Load Apache 2.0 DA3-LARGE-1.1 + DA3METRIC-LARGE with Zero-Sync RoPE & channels_last DPT heads."""
+def load_v4_turbo_models(
+    device: torch.device,
+    load_metric: bool = True,
+    use_triton_kernels: bool = True,
+    use_triton_ls_ln: bool = True,
+    use_cudnn_sdpa: bool = True,
+) -> tuple[Any, Any | None]:
+    """Load Apache 2.0 DA3-LARGE-1.1 (+ optional DA3METRIC-LARGE) with Triton ViT-L kernels,
+    cuDNN 9 FMHA, Zero-Sync RoPE, and channels_last DPT heads.
+
+    Pass `load_metric=False` for LITE mode (`da3_metric=None`, ~35% faster multi-view depth).
+    """
     from depth_anything_3.api import DepthAnything3
 
     da3_pose = DepthAnything3.from_pretrained("depth-anything/DA3-LARGE-1.1").to(device).eval()
     patch_da3_safe_align(da3_pose)
-    da3_metric = DepthAnything3.from_pretrained("depth-anything/DA3METRIC-LARGE").to(device).eval()
     patch_rope_zero_sync(da3_pose)
-    patch_rope_zero_sync(da3_metric)
-    # channels_last on Conv2d DPT heads speeds up head inference +6% (pose) / +23% (metric) at 0.00 mm delta!
+
+    da3_metric = None
+    if load_metric:
+        da3_metric = DepthAnything3.from_pretrained("depth-anything/DA3METRIC-LARGE").to(device).eval()
+        patch_rope_zero_sync(da3_metric)
+
     if device.type == "cuda":
+        # channels_last on Conv2d DPT heads speeds up head inference +6% (pose) / +23% (metric) at 0.00 mm delta
         if hasattr(da3_pose, "model") and hasattr(da3_pose.model, "head"):
             da3_pose.model.head.to(memory_format=torch.channels_last)
-        if hasattr(da3_metric, "model") and hasattr(da3_metric.model, "head"):
+        if da3_metric is not None and hasattr(da3_metric, "model") and hasattr(da3_metric.model, "head"):
             da3_metric.model.head.to(memory_format=torch.channels_last)
+
+        if use_triton_kernels:
+            try:
+                from depth.triton_kernels import patch_da3_triton_vit
+
+                patch_da3_triton_vit(
+                    da3_pose,
+                    use_triton_rope=True,
+                    use_triton_ls_ln=use_triton_ls_ln,
+                    use_cudnn_sdpa=use_cudnn_sdpa,
+                )
+                if da3_metric is not None:
+                    patch_da3_triton_vit(
+                        da3_metric,
+                        use_triton_rope=True,
+                        use_triton_ls_ln=use_triton_ls_ln,
+                        use_cudnn_sdpa=use_cudnn_sdpa,
+                    )
+            except Exception:
+                pass
     return da3_pose, da3_metric
 
 
 def annotate_clip_5fps_v4_turbo(
     clip: dict[str, Any],
     da3_pose: Any,
-    da3_metric: Any,
+    da3_metric: Any | None,
     device: torch.device,
     chunk_steps: int = 50,
     pose_win: int = 6,
     fuse_passes: int = 2,
     res: int = 392,
     profile_stages: bool = False,
-) -> tuple[dict[str, list[np.ndarray]], dict[str, float]]:
-    """Run V4-Turbo 392+392 + PropGate CUDA Fusion in streaming 10-second chunks (50 steps @ 5fps).
+    return_gpu: bool = False,
+    use_triton: bool = True,
+) -> tuple[dict[str, list[np.ndarray]] | dict[str, torch.Tensor], dict[str, float]]:
+    """Run V4-Turbo 392+392 + PropGate CUDA/Triton Fusion in streaming 10-second chunks (50 steps @ 5fps).
 
     Input `clip` schema:
       {
         "timestamps": list[float],          # length T (e.g. 300 for 60s @ 5fps)
         "has_fk": bool,
+        "ee_frame_verified": bool,          # optional; set False if ee_pts is not in camera-world frame
         "ee_pts": list[list[np.ndarray]],   # per-timestep list of 3D EE positions in world frame
         "cams": {
           cam_name: {
@@ -122,18 +159,25 @@ def annotate_clip_5fps_v4_turbo(
         }
       }
 
+    Options:
+      - `da3_metric=None`: LITE mode (skips DA3METRIC-LARGE & frequency fusion for ~35% speedup).
+      - `return_gpu=True`: returns `dict[cam_name] -> torch.Tensor [T, H, W]` on GPU float32 (zero D2H copy!).
+
     Returns:
-      - full_depths: dict[cam_name] -> list[np.ndarray float32 meters (H, W)] of length T
+      - full_depths: dict[cam_name] -> list[np.ndarray (H, W)] (or GPU Tensor [T, H, W] if return_gpu=True)
       - profile: synchronized GPU timing breakdown (seconds & views/sec)
     """
     cams = clip["cams"]
     cam_names = list(cams.keys())
     n_steps = len(clip["timestamps"])
-    full_depths: dict[str, list[np.ndarray]] = {cn: [] for cn in cam_names}
+    has_metric = da3_metric is not None
+    full_depths_cpu: dict[str, list[np.ndarray]] = {cn: [] for cn in cam_names}
+    full_depths_gpu_chunks: dict[str, list[torch.Tensor]] = {cn: [] for cn in cam_names}
     static_cams = detect_static_cams(cams)
     # Guard against zero-parallax FOV/table collapse when an episode has ONLY 1 stationary camera:
-    # DA3-LARGE-1.1 requires multi-camera or motion parallax; fall back cleanly to calibrated DA3METRIC-LARGE.
-    zero_parallax_single_cam = (len(cam_names) == 1 and len(static_cams) == 1)
+    # DA3-LARGE-1.1 requires multi-camera or motion parallax; fall back cleanly to DA3METRIC-LARGE when loaded.
+    zero_parallax_single_cam = (len(cam_names) == 1 and len(static_cams) == 1 and has_metric)
+    ee_frame_verified = clip.get("ee_frame_verified", True)
 
     # Common DA3-LARGE-1.1 multi-view target (th, tw) across all cameras (matches gpu_preprocess_frames!)
     cam_hws = {cn: cams[cn]["hw"] for cn in cam_names}
@@ -179,6 +223,7 @@ def annotate_clip_5fps_v4_turbo(
         cal_clip = {
             "timestamps": [clip["timestamps"][i] for i in cal_idxs],
             "has_fk": clip.get("has_fk", False),
+            "ee_frame_verified": ee_frame_verified,
             "ee_pts": [ee_all[i] for i in cal_idxs],
             "cams": {
                 cn: {
@@ -194,14 +239,16 @@ def annotate_clip_5fps_v4_turbo(
         # Single uint8 H2D upload + shared GPU resize for cal_clip!
         cal_fr = {cn: upload_frames_u8_to_gpu_float(cal_clip["cams"][cn]["frames"], device) for cn in cam_names}
         cal_norm_cache: dict[tuple[str, int, int], torch.Tensor] = {}
-        cal_dM = infer_da3_metric_from_gpu(
-            da3_metric, cal_fr, {cn: cal_clip["cams"][cn]["Ks"] for cn in cam_names},
-            res, device, use_bf16=True, batch_frames=metric_batch_frames, norm_cache_out=cal_norm_cache,
-        )
-        # Cache all 6 keyframes' DA3METRIC outputs so chunks skip re-running them!
-        for cn in cam_names:
-            for ki, gi in enumerate(cal_idxs):
-                cal_met_global[cn][gi] = cal_dM[cn][ki].detach()
+        cal_dM: dict[str, torch.Tensor] | None = None
+        if has_metric:
+            cal_dM = infer_da3_metric_from_gpu(
+                da3_metric, cal_fr, {cn: cal_clip["cams"][cn]["Ks"] for cn in cam_names},
+                res, device, use_bf16=True, batch_frames=metric_batch_frames, norm_cache_out=cal_norm_cache,
+            )
+            # Cache all 6 keyframes' DA3METRIC outputs so chunks skip re-running them!
+            for cn in cam_names:
+                for ki, gi in enumerate(cal_idxs):
+                    cal_met_global[cn][gi] = cal_dM[cn][ki].detach()
 
         cal_pose_norm = {
             cn: cal_norm_cache[(cn, pose_th, pose_tw)] if (cn, pose_th, pose_tw) in cal_norm_cache
@@ -217,20 +264,21 @@ def annotate_clip_5fps_v4_turbo(
         )[0]
         _, ep_align_meta = align_v4_cuda_batched(
             cal_clip, cal_pose_d, cal_fr, list(range(len(cal_idxs))), device,
-            confs_gpu=cal_pose_c, metric_prior_gpu=cal_dM, prior_weight=0.35,
+            confs_gpu=cal_pose_c, metric_prior_gpu=cal_dM, prior_weight=(0.35 if has_metric else 0.0),
             param_mode="linear_tight", fk_weight=(2.2 if cal_clip["has_fk"] else 0.0),
             joint_prior=True, stride=24, n_opt_steps=24, downsample_target=2,
-            exp_comp=True, enable_tilt=True,
+            exp_comp=True, enable_tilt=True, use_triton=use_triton,
         )
         prev_raw_last = {cn: cal_pose_d[cn][0].detach() for cn in cam_names}
-        ratios_m2p: dict[str, float] = {}
-        for cn in cam_names:
-            dl_s, dm_s = cal_pose_d[cn][:, ::4, ::4], cal_dM[cn][:, ::4, ::4]
-            ok = (dl_s > 0.10) & (dl_s < 8.0) & (dm_s > 0.10) & (dm_s < 8.0)
-            if ok.sum() > 64:
-                ratios_m2p[cn] = float(torch.median(dl_s[ok] / dm_s[ok]).clamp(0.15, 6.0).item())
-        if ratios_m2p:
-            metric_to_pose_ratio = ratios_m2p
+        if cal_dM is not None:
+            ratios_m2p: dict[str, float] = {}
+            for cn in cam_names:
+                dl_s, dm_s = cal_pose_d[cn][:, ::4, ::4], cal_dM[cn][:, ::4, ::4]
+                ok = (dl_s > 0.10) & (dl_s < 8.0) & (dm_s > 0.10) & (dm_s < 8.0)
+                if ok.sum() > 64:
+                    ratios_m2p[cn] = float(torch.median(dl_s[ok] / dm_s[ok]).clamp(0.15, 6.0).item())
+            if ratios_m2p:
+                metric_to_pose_ratio = ratios_m2p
         _sync_if_prof()
         t_al += time.perf_counter() - tc0
 
@@ -244,6 +292,7 @@ def annotate_clip_5fps_v4_turbo(
         chunk_clip = {
             "timestamps": clip["timestamps"][c_start:c_end],
             "has_fk": clip.get("has_fk", False),
+            "ee_frame_verified": ee_frame_verified,
             "ee_pts": (clip.get("ee_pts") or [[] for _ in range(n_steps)])[c_start:c_end],
             "cams": {
                 cn: {
@@ -262,25 +311,27 @@ def annotate_clip_5fps_v4_turbo(
             for cn in cam_names
         }
 
-        # 1. Zero-Copy Batched DA3METRIC-LARGE forward (reusing cal_clip cached keyframes + populating norm_cache!)
-        _sync_if_prof()
-        t2 = time.perf_counter()
-        chunk_cached_met = {
-            cn: {gi - c_start: td for gi, td in cal_met_global[cn].items() if c_start <= gi < c_end}
-            for cn in cam_names
-        }
+        # 1. Zero-Copy Batched DA3METRIC-LARGE forward (skipped cleanly when da3_metric=None!)
         norm_cache: dict[tuple[str, int, int], torch.Tensor] = {}
-        dM_chunk = infer_da3_metric_from_gpu(
-            da3_metric, frames_gpu,
-            {cn: chunk_clip["cams"][cn]["Ks"] for cn in cam_names},
-            res, device, use_bf16=True, batch_frames=metric_batch_frames,
-            cached_by_cam=chunk_cached_met, norm_cache_out=norm_cache,
-        )
-        _sync_if_prof()
-        t_met += time.perf_counter() - t2
+        dM_chunk: dict[str, torch.Tensor] | None = None
+        if has_metric:
+            _sync_if_prof()
+            t2 = time.perf_counter()
+            chunk_cached_met = {
+                cn: {gi - c_start: td for gi, td in cal_met_global[cn].items() if c_start <= gi < c_end}
+                for cn in cam_names
+            }
+            dM_chunk = infer_da3_metric_from_gpu(
+                da3_metric, frames_gpu,
+                {cn: chunk_clip["cams"][cn]["Ks"] for cn in cam_names},
+                res, device, use_bf16=True, batch_frames=metric_batch_frames,
+                cached_by_cam=chunk_cached_met, norm_cache_out=norm_cache,
+            )
+            _sync_if_prof()
+            t_met += time.perf_counter() - t2
 
         # 2. Zero-Copy 1-Frame Overlapping Batched DA3-LARGE-1.1 Pose forward (reuses pre-resized norm_cache!)
-        if zero_parallax_single_cam:
+        if zero_parallax_single_cam and dM_chunk is not None:
             dL_chunk = {cn: dM_chunk[cn].clone() for cn in cam_names}
             cL_chunk = None
         else:
@@ -322,9 +373,9 @@ def annotate_clip_5fps_v4_turbo(
                 prev_raw_last=prev_raw_last,
                 metric_chunk=dM_chunk,
                 metric_to_pose_ratio=metric_to_pose_ratio,
-                tether_w=0.12,
+                tether_w=(0.12 if dM_chunk is not None else 0.0),
             )
-            if metric_to_pose_ratio is None:
+            if dM_chunk is not None and metric_to_pose_ratio is None:
                 ratios_m2p_c: dict[str, float] = {}
                 for cn in cam_names:
                     dl_s = dL_chunk[cn][:, ::4, ::4]
@@ -337,7 +388,7 @@ def annotate_clip_5fps_v4_turbo(
             _sync_if_prof()
             t_pose += time.perf_counter() - t0
 
-        # 3. Episode-Locked Zero-Sync Batched CUDA V4 Align (solved ONCE on Chunk 0 -> reused across episode!)
+        # 3. Episode-Locked Zero-Sync Batched CUDA/Triton V4 Align (solved ONCE on Chunk 0 -> reused across episode!)
         _sync_if_prof()
         t4 = time.perf_counter()
         if ep_align_meta is None:
@@ -345,9 +396,10 @@ def annotate_clip_5fps_v4_turbo(
             dL_al, ep_align_meta = align_v4_cuda_batched(
                 chunk_clip, dL_chunk, frames_gpu, fit_steps, device,
                 confs_gpu=cL_chunk,
-                metric_prior_gpu=dM_chunk, prior_weight=0.35,
+                metric_prior_gpu=dM_chunk, prior_weight=(0.35 if dM_chunk is not None else 0.0),
                 param_mode="linear_tight", fk_weight=(2.2 if chunk_clip["has_fk"] else 0.0),
                 joint_prior=True, stride=24, n_opt_steps=16, downsample_target=2,
+                use_triton=use_triton,
             )
         else:
             dL_al = apply_v4_align_params_cuda(dL_chunk, ep_align_meta)
@@ -358,13 +410,16 @@ def annotate_clip_5fps_v4_turbo(
         _sync_if_prof()
         t_al += time.perf_counter() - t4
 
-        # 4. Frequency Fusion (Multi-Cam LF=0.05) + PropGate Exp-Comp Bidirectional Trust Fusion + Seamless Halo Temporal + Guided Filter
+        # 4. Frequency Fusion (when DA3METRIC loaded) + PropGate Fusion + Seamless Halo Temporal + Guided Filter
         _sync_if_prof()
         t6 = time.perf_counter()
-        d_freq = fuse_hybrid_freq_v4_cuda(
-            dL_al, dM_chunk, w_lf_detail=w_lf_all, w_hf_detail=0.55, sigma_px=7.0,
-            wrist_cams=wrist_cams, w_lf_wrist=0.05,
-        )
+        if dM_chunk is not None:
+            d_freq = fuse_hybrid_freq_v4_cuda(
+                dL_al, dM_chunk, w_lf_detail=w_lf_all, w_hf_detail=0.55, sigma_px=7.0,
+                wrist_cams=wrist_cams, w_lf_wrist=0.05,
+            )
+        else:
+            d_freq = dL_al
 
         halo_n = 0
         if prev_halo_d is not None and prev_halo_i is not None and prev_halo_c2w is not None and prev_halo_K is not None:
@@ -389,6 +444,7 @@ def annotate_clip_5fps_v4_turbo(
             fuse_passes=fuse_passes, blend_strength=0.60, sigma_rgb=18.0, sigma_geo_m=0.125,
             use_guided=True, prop_gate=True, far_head_boost=2.1, wrist_blend_far=0.78,
             exp_comp=True, full_workspace_anchor=True, bidir_near=True,
+            return_gpu=return_gpu, use_triton=use_triton,
         )
 
         # Save 2-frame halo for seamless next-chunk temporal smoothing
@@ -400,13 +456,25 @@ def annotate_clip_5fps_v4_turbo(
         _sync_if_prof()
         t_post += time.perf_counter() - t6
 
-        for cn in cam_names:
-            full_depths[cn].extend(out_chunk[cn][halo_n:])
+        if return_gpu:
+            for cn in cam_names:
+                full_depths_gpu_chunks[cn].append(out_chunk[cn][halo_n:])
+        else:
+            for cn in cam_names:
+                full_depths_cpu[cn].extend(out_chunk[cn][halo_n:])
 
     if device.type == "cuda":
         torch.cuda.synchronize()
     t_gpu_total = time.perf_counter() - t_gpu_start
     n_views = n_steps * len(cam_names)
+    full_depths: dict[str, list[np.ndarray]] | dict[str, torch.Tensor]
+    if return_gpu:
+        full_depths = {
+            cn: (full_depths_gpu_chunks[cn][0] if len(full_depths_gpu_chunks[cn]) == 1 else torch.cat(full_depths_gpu_chunks[cn], dim=0))
+            for cn in cam_names
+        }
+    else:
+        full_depths = full_depths_cpu
     return full_depths, {
         "views": n_views,
         "gpu_total_s": round(t_gpu_total, 3),

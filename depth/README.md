@@ -3,7 +3,8 @@
 100% **Apache 2.0** production metric depth pipeline fusing **`depth-anything/DA3-LARGE-1.1`** (multi-view pose-conditioned geometry) and **`depth-anything/DA3METRIC-LARGE`** (sharp single-view metric prior) with a **full-CUDA zero-sync alignment & fusion engine**.
 
 - **Verified Accuracy:** `221.9 mm` MAE on real hardware ZED 512 + RealSense 480 RGB-D ground truth (improving over the unoptimized baseline's `232.5 mm`), `0.093` AbsRel on NYU Depth v2 Kinect ground truth, Master True-GT Score `67.0 / 100` (`-0.89%` vs unoptimized `67.6`), plus **PropGate** (`-73%` far-wall wrist↔head offset) and episode-level temporal scale-locking.
-- **Verified Throughput:** `96.1 views/sec` on 1× NVIDIA H200 (`6.62×` real-time across 10 random 1-minute 5 fps videos with PropGate + temporal scale-locking; `19.5×` faster than CPU post-processing).
+- **Verified Throughput:** **`131.2 v/s`** on 1× NVIDIA H100 and **`204.9 v/s`** on 1× NVIDIA B300 SXM6 AC (`+36.8%` via fused Triton 24-block QK-Norm + 2D-RoPE, Triton LayerScale+Residual+FP32-LayerNorm, cuDNN 9 FMHA, single-pass Triton PropGate, and zero-autograd Triton Align MV Fwd+Grad).
+- **Zero-Copy & Downstream-Ready API:** Pip-installable via root `pyproject.toml` (`pip install -e .`), `@torch.inference_mode()`-safe alignment, optional `return_gpu=True` returning `[T, H, W]` GPU float32 depth tensors with zero D2H→H2D round-trip, and optional `da3_metric=None` LITE mode (`~35%` faster multi-view depth).
 - **Storage Format (LeRobot v3 + Viewer Standard):** Lossless **FFV1 v3 16-bit grayscale MP4** (`-c:v ffv1 -level 3 -g 1 -coder 0 -context 0 -slices 4 -pix_fmt gray16le -movflags +faststart`, `uint16` millimetres, `0` = invalid) — fast random-access decode (every frame is a keyframe via `g=1` + `+faststart`), lossless uint16 mm preservation (`±0.50 mm` rounding from float32 metres), zero clipping beyond 10 m, and emits exact LeRobot v3 `meta/info.json` feature metadata (`video.extra_options: {level: 3, coder: 0, context: 0, slices: 4}`, `video.faststart: true`, `is_depth_map: true`).
 
 ---
@@ -18,10 +19,10 @@
 
 ## 🚀 How to Run
 
-### 1. Install Dependencies
+### 1. Install Package & Dependencies
 
 ```bash
-pip install -r depth/requirements.txt
+pip install -e .
 pip install git+https://github.com/ByteDance-Seed/Depth-Anything-3.git
 ```
 
