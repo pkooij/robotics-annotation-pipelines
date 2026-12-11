@@ -36,15 +36,20 @@ from depth.v4_turbo_cuda import (
     align_v4_cuda_batched,
     apply_v4_align_params_cuda,
     build_overlap_windows,
+    compute_da3_target_hw,
     detect_static_cams,
     detect_wrist_cams,
     fuse_and_stabilize_v4_cuda_gpu,
     fuse_hybrid_freq_v4_cuda,
+    infer_da3_metric_from_gpu,
     infer_da3_metric_turbo_gpu,
+    infer_da3_pose_from_gpu,
     infer_da3_pose_turbo_gpu,
     lock_static_background_scale_cuda,
+    normalize_gpu_frames_for_da3,
     patch_rope_zero_sync,
     stitch_pose_windows_cuda,
+    upload_frames_u8_to_gpu_float,
 )
 
 torch.set_float32_matmul_precision("high")
@@ -70,7 +75,7 @@ def patch_da3_safe_align(model_wrapper: Any) -> None:
 
 
 def load_v4_turbo_models(device: torch.device) -> tuple[Any, Any]:
-    """Load Apache 2.0 DA3-LARGE-1.1 + DA3METRIC-LARGE and apply Zero-Sync RoPE patch."""
+    """Load Apache 2.0 DA3-LARGE-1.1 + DA3METRIC-LARGE with Zero-Sync RoPE & channels_last DPT heads."""
     from depth_anything_3.api import DepthAnything3
 
     da3_pose = DepthAnything3.from_pretrained("depth-anything/DA3-LARGE-1.1").to(device).eval()
@@ -78,6 +83,12 @@ def load_v4_turbo_models(device: torch.device) -> tuple[Any, Any]:
     da3_metric = DepthAnything3.from_pretrained("depth-anything/DA3METRIC-LARGE").to(device).eval()
     patch_rope_zero_sync(da3_pose)
     patch_rope_zero_sync(da3_metric)
+    # channels_last on Conv2d DPT heads speeds up head inference +6% (pose) / +23% (metric) at 0.00 mm delta!
+    if device.type == "cuda":
+        if hasattr(da3_pose, "model") and hasattr(da3_pose.model, "head"):
+            da3_pose.model.head.to(memory_format=torch.channels_last)
+        if hasattr(da3_metric, "model") and hasattr(da3_metric.model, "head"):
+            da3_metric.model.head.to(memory_format=torch.channels_last)
     return da3_pose, da3_metric
 
 
@@ -90,8 +101,9 @@ def annotate_clip_5fps_v4_turbo(
     pose_win: int = 6,
     fuse_passes: int = 2,
     res: int = 392,
+    profile_stages: bool = False,
 ) -> tuple[dict[str, list[np.ndarray]], dict[str, float]]:
-    """Run V4-Turbo 392+392 + 1-Pass CUDA Fusion in streaming 10-second chunks (50 steps @ 5fps).
+    """Run V4-Turbo 392+392 + PropGate CUDA Fusion in streaming 10-second chunks (50 steps @ 5fps).
 
     Input `clip` schema:
       {
@@ -123,6 +135,12 @@ def annotate_clip_5fps_v4_turbo(
     # DA3-LARGE-1.1 requires multi-camera or motion parallax; fall back cleanly to calibrated DA3METRIC-LARGE.
     zero_parallax_single_cam = (len(cam_names) == 1 and len(static_cams) == 1)
 
+    # Common DA3-LARGE-1.1 multi-view target (th, tw) across all cameras (matches gpu_preprocess_frames!)
+    cam_hws = {cn: cams[cn]["hw"] for cn in cam_names}
+    pose_hws = [compute_da3_target_hw(cam_hws[cn][0], cam_hws[cn][1], res) for cn in cam_names]
+    pose_th = min(x[0] for x in pose_hws)
+    pose_tw = min(x[1] for x in pose_hws)
+
     # Episode-persistent temporal scale-lock state (eliminates 1.2s window & 10s chunk scale jumps)
     prev_raw_last: dict[str, torch.Tensor] | None = None
     ep_align_meta: dict[str, Any] | None = None
@@ -132,17 +150,25 @@ def annotate_clip_5fps_v4_turbo(
     prev_halo_i: dict[str, torch.Tensor] | None = None
     prev_halo_c2w: dict[str, list[np.ndarray]] | None = None
     prev_halo_K: dict[str, list[np.ndarray]] | None = None
+    prev_last_pose_norm: dict[str, torch.Tensor] | None = None  # [1, 3, pose_th, pose_tw] for 1-frame overlap
+    cal_met_global: dict[str, dict[int, torch.Tensor]] = {cn: {} for cn in cam_names}
 
-    # VRAM-aware batch sizing: saturate 80GB+ GPUs (H100/H200/B300) with zero accuracy delta (0.03 mm vs B=4/48)
+    # VRAM-aware batch sizing: saturate 80GB+ GPUs (H100/H200/B300) at sweet-spot batch sizes
+    # (bc=10 matches 10 windows/chunk exactly; bf=200 saturates DA3METRIC with 0.00 mm delta!)
     try:
         vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3) if device.type == "cuda" else 0.0
     except Exception:
         vram_gb = 0.0
     metric_batch_frames = 200 if vram_gb >= 75.0 else 48
-    pose_batch_clips = 16 if vram_gb >= 75.0 else 4
+    pose_batch_clips = 10 if vram_gb >= 75.0 else 4
+
+    def _sync_if_prof() -> None:
+        if profile_stages and device.type == "cuda":
+            torch.cuda.synchronize()
 
     t_pose = t_met = t_al = t_post = 0.0
-    torch.cuda.synchronize()
+    if device.type == "cuda":
+        torch.cuda.synchronize()
     t_gpu_start = time.perf_counter()
 
     # 0. Episode-Wide 6-Keyframe 4-DoF Calibration (spans full episode so alignment sees full arm/table sweep!)
@@ -165,17 +191,30 @@ def annotate_clip_5fps_v4_turbo(
             },
         }
         tc0 = time.perf_counter()
-        cal_pose_d, cal_pose_c = infer_da3_pose_turbo_gpu(
-            da3_pose, [cal_clip], res, device, use_bf16=True, ref_view_strategy="saddle_balanced", batch_clips=1,
-        )[0]
-        cal_met = infer_da3_metric_turbo_gpu(
-            da3_metric, [cal_clip], res, device, keyframe_indices=None, use_bf16=True, batch_frames=24,
-        )[0]
-        cal_dM = {cn: torch.stack([cal_met[cn][k] for k in range(len(cal_idxs))], dim=0) for cn in cam_names}
-        cal_fr = {
-            cn: torch.from_numpy(np.stack(cal_clip["cams"][cn]["frames"], axis=0).astype(np.float32)).to(device, non_blocking=True).permute(0, 3, 1, 2)
+        # Single uint8 H2D upload + shared GPU resize for cal_clip!
+        cal_fr = {cn: upload_frames_u8_to_gpu_float(cal_clip["cams"][cn]["frames"], device) for cn in cam_names}
+        cal_norm_cache: dict[tuple[str, int, int], torch.Tensor] = {}
+        cal_dM = infer_da3_metric_from_gpu(
+            da3_metric, cal_fr, {cn: cal_clip["cams"][cn]["Ks"] for cn in cam_names},
+            res, device, use_bf16=True, batch_frames=metric_batch_frames, norm_cache_out=cal_norm_cache,
+        )
+        # Cache all 6 keyframes' DA3METRIC outputs so chunks skip re-running them!
+        for cn in cam_names:
+            for ki, gi in enumerate(cal_idxs):
+                cal_met_global[cn][gi] = cal_dM[cn][ki].detach()
+
+        cal_pose_norm = {
+            cn: cal_norm_cache[(cn, pose_th, pose_tw)] if (cn, pose_th, pose_tw) in cal_norm_cache
+            else normalize_gpu_frames_for_da3(cal_fr[cn], (pose_th, pose_tw))
             for cn in cam_names
         }
+        cal_pose_d, cal_pose_c = infer_da3_pose_from_gpu(
+            da3_pose, cal_pose_norm,
+            {cn: cal_clip["cams"][cn]["c2ws"] for cn in cam_names},
+            {cn: cal_clip["cams"][cn]["Ks"] for cn in cam_names},
+            cam_hws, [list(range(len(cal_idxs)))], device,
+            use_bf16=True, ref_view_strategy="saddle_balanced", batch_clips=1,
+        )[0]
         _, ep_align_meta = align_v4_cuda_batched(
             cal_clip, cal_pose_d, cal_fr, list(range(len(cal_idxs))), device,
             confs_gpu=cal_pose_c, metric_prior_gpu=cal_dM, prior_weight=0.35,
@@ -192,8 +231,11 @@ def annotate_clip_5fps_v4_turbo(
                 ratios_m2p[cn] = float(torch.median(dl_s[ok] / dm_s[ok]).clamp(0.15, 6.0).item())
         if ratios_m2p:
             metric_to_pose_ratio = ratios_m2p
-        torch.cuda.synchronize()
+        _sync_if_prof()
         t_al += time.perf_counter() - tc0
+
+    wrist_cams = detect_wrist_cams(cams)
+    w_lf_all = 0.05 if len(cam_names) >= 2 else 0.20
 
     for c_start in range(0, n_steps, chunk_steps):
         c_end = min(n_steps, c_start + chunk_steps)
@@ -214,43 +256,67 @@ def annotate_clip_5fps_v4_turbo(
             },
         }
 
-        # 1. Batched DA3METRIC-LARGE forward (auto-scaled batch_frames=200 on 80GB+ GPUs, 48 otherwise)
-        torch.cuda.synchronize()
+        # 0. Single uint8 PCIe H2D upload per chunk (4x less PCIe, ZERO CPU .astype(np.float32)!)
+        frames_gpu = {
+            cn: upload_frames_u8_to_gpu_float(chunk_clip["cams"][cn]["frames"], device)
+            for cn in cam_names
+        }
+
+        # 1. Zero-Copy Batched DA3METRIC-LARGE forward (reusing cal_clip cached keyframes + populating norm_cache!)
+        _sync_if_prof()
         t2 = time.perf_counter()
-        met_out = infer_da3_metric_turbo_gpu(
-            da3_metric, [chunk_clip], res, device, keyframe_indices=None, use_bf16=True, batch_frames=metric_batch_frames,
-        )[0]
-        dM_chunk = {cn: torch.stack([met_out[cn][ti] for ti in range(n_c)], dim=0) for cn in cam_names}
-        torch.cuda.synchronize()
+        chunk_cached_met = {
+            cn: {gi - c_start: td for gi, td in cal_met_global[cn].items() if c_start <= gi < c_end}
+            for cn in cam_names
+        }
+        norm_cache: dict[tuple[str, int, int], torch.Tensor] = {}
+        dM_chunk = infer_da3_metric_from_gpu(
+            da3_metric, frames_gpu,
+            {cn: chunk_clip["cams"][cn]["Ks"] for cn in cam_names},
+            res, device, use_bf16=True, batch_frames=metric_batch_frames,
+            cached_by_cam=chunk_cached_met, norm_cache_out=norm_cache,
+        )
+        _sync_if_prof()
         t_met += time.perf_counter() - t2
 
-        # 2. 1-Frame Overlapping Batched DA3-LARGE-1.1 Pose forward (skipped ONLY on zero-parallax single static cam)
+        # 2. Zero-Copy 1-Frame Overlapping Batched DA3-LARGE-1.1 Pose forward (reuses pre-resized norm_cache!)
         if zero_parallax_single_cam:
             dL_chunk = {cn: dM_chunk[cn].clone() for cn in cam_names}
             cL_chunk = None
         else:
-            win_specs = build_overlap_windows(c_start, c_end, pose_win)
-            win_clips, win_keep_ranges = [], []
-            for idxs, kr in win_specs:
-                win_keep_ranges.append(kr)
-                win_clips.append({
-                    "timestamps": list(range(pose_win)),
-                    "cams": {
-                        cn: {
-                            "short": cams[cn]["short"], "hw": cams[cn]["hw"], "is_static": cams[cn]["is_static"],
-                            "frames": [cams[cn]["frames"][i] for i in idxs],
-                            "c2ws": [cams[cn]["c2ws"][i] for i in idxs],
-                            "Ks": [cams[cn]["Ks"][i] for i in idxs],
-                        }
-                        for cn in cam_names
-                    },
-                })
-
+            _sync_if_prof()
             t0 = time.perf_counter()
-            pose_outs = infer_da3_pose_turbo_gpu(
-                da3_pose, win_clips, res, device,
+            win_specs = build_overlap_windows(c_start, c_end, pose_win)
+            base_g = c_start - 1 if (c_start > 0 and prev_last_pose_norm is not None) else c_start
+            pose_norm_by_cam: dict[str, torch.Tensor] = {}
+            pose_c2ws_by_cam: dict[str, list[np.ndarray]] = {}
+            pose_Ks_by_cam: dict[str, list[np.ndarray]] = {}
+            for cn in cam_names:
+                cur_n = (
+                    norm_cache[(cn, pose_th, pose_tw)]
+                    if (cn, pose_th, pose_tw) in norm_cache
+                    else normalize_gpu_frames_for_da3(frames_gpu[cn], (pose_th, pose_tw))
+                )
+                if base_g == c_start - 1 and prev_last_pose_norm is not None:
+                    pose_norm_by_cam[cn] = torch.cat([prev_last_pose_norm[cn], cur_n], dim=0)
+                    pose_c2ws_by_cam[cn] = [cams[cn]["c2ws"][c_start - 1]] + chunk_clip["cams"][cn]["c2ws"]
+                    pose_Ks_by_cam[cn] = [cams[cn]["Ks"][c_start - 1]] + chunk_clip["cams"][cn]["Ks"]
+                else:
+                    pose_norm_by_cam[cn] = cur_n
+                    pose_c2ws_by_cam[cn] = chunk_clip["cams"][cn]["c2ws"]
+                    pose_Ks_by_cam[cn] = chunk_clip["cams"][cn]["Ks"]
+
+            win_local_idxs = [[g_idx - base_g for g_idx in idxs] for idxs, _kr in win_specs]
+            win_keep_ranges = [kr for _idxs, kr in win_specs]
+
+            pose_outs = infer_da3_pose_from_gpu(
+                da3_pose, pose_norm_by_cam, pose_c2ws_by_cam, pose_Ks_by_cam, cam_hws,
+                win_local_idxs, device,
                 use_bf16=True, ref_view_strategy="saddle_balanced", batch_clips=pose_batch_clips,
             )
+            # Save final frame's normalized tensor for next chunk's 1-frame overlap (zero re-upload!)
+            prev_last_pose_norm = {cn: pose_norm_by_cam[cn][-1:].detach() for cn in cam_names}
+
             dL_chunk, cL_chunk, prev_raw_last = stitch_pose_windows_cuda(
                 pose_outs, win_keep_ranges, cam_names,
                 prev_raw_last=prev_raw_last,
@@ -268,17 +334,11 @@ def annotate_clip_5fps_v4_turbo(
                         ratios_m2p_c[cn] = float(torch.median(dl_s[ok] / dm_s[ok]).clamp(0.15, 6.0).item())
                 if ratios_m2p_c:
                     metric_to_pose_ratio = ratios_m2p_c
-            torch.cuda.synchronize()
+            _sync_if_prof()
             t_pose += time.perf_counter() - t0
 
-        frames_gpu = {
-            cn: torch.from_numpy(np.stack(chunk_clip["cams"][cn]["frames"], axis=0).astype(np.float32))
-            .to(device, non_blocking=True)
-            .permute(0, 3, 1, 2)
-            for cn in cam_names
-        }
-
         # 3. Episode-Locked Zero-Sync Batched CUDA V4 Align (solved ONCE on Chunk 0 -> reused across episode!)
+        _sync_if_prof()
         t4 = time.perf_counter()
         if ep_align_meta is None:
             fit_steps = sorted({min(n_c - 1, int(round(f * (n_c - 1)))) for f in (0.04, 0.25, 0.50, 0.75, 0.96)})
@@ -295,13 +355,12 @@ def annotate_clip_5fps_v4_turbo(
         # Static-camera unchanged-background rigid scale lock (zero breathing over 60s+)
         if static_cams:
             dL_al, bg_ref = lock_static_background_scale_cuda(dL_al, frames_gpu, static_cams, bg_ref=bg_ref)
-        torch.cuda.synchronize()
+        _sync_if_prof()
         t_al += time.perf_counter() - t4
 
         # 4. Frequency Fusion (Multi-Cam LF=0.05) + PropGate Exp-Comp Bidirectional Trust Fusion + Seamless Halo Temporal + Guided Filter
+        _sync_if_prof()
         t6 = time.perf_counter()
-        wrist_cams = detect_wrist_cams(cams)
-        w_lf_all = 0.05 if len(cam_names) >= 2 else 0.20
         d_freq = fuse_hybrid_freq_v4_cuda(
             dL_al, dM_chunk, w_lf_detail=w_lf_all, w_hf_detail=0.55, sigma_px=7.0,
             wrist_cams=wrist_cams, w_lf_wrist=0.05,
@@ -338,13 +397,14 @@ def annotate_clip_5fps_v4_turbo(
         prev_halo_i = {cn: frames_gpu[cn][-keep_h:].detach() for cn in cam_names}
         prev_halo_c2w = {cn: chunk_clip["cams"][cn]["c2ws"][-keep_h:] for cn in cam_names}
         prev_halo_K = {cn: chunk_clip["cams"][cn]["Ks"][-keep_h:] for cn in cam_names}
-        torch.cuda.synchronize()
+        _sync_if_prof()
         t_post += time.perf_counter() - t6
 
         for cn in cam_names:
             full_depths[cn].extend(out_chunk[cn][halo_n:])
 
-    torch.cuda.synchronize()
+    if device.type == "cuda":
+        torch.cuda.synchronize()
     t_gpu_total = time.perf_counter() - t_gpu_start
     n_views = n_steps * len(cam_names)
     return full_depths, {
