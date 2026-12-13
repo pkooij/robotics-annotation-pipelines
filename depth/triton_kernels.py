@@ -790,7 +790,7 @@ def _align_mv_fwd_grad_kernel(
     # Outputs
     Loss_ptr,     # [P]
     Grad_ptr,     # [P, 8] -> [dsi, dbi, dgxi, dgyi, dsj, dbj, dgxj, dgyj]
-    P, N, C_tgt: tl.constexpr, Ht, Wt,
+    inv_P, N, C_tgt: tl.constexpr, Ht, Wt,
     scale_tx, scale_ty,
     USE_CONF: tl.constexpr,
     EXP_COMP: tl.constexpr,
@@ -962,7 +962,7 @@ def _align_mv_fwd_grad_kernel(
     tl.store(Loss_ptr + p, pair_loss)
 
     if COMPUTE_GRAD:
-        scale_L = tl.where(n_val >= 10.0, 1.0 / P.to(tl.float32), 0.0)
+        scale_L = tl.where(n_val >= 10.0, inv_P, 0.0)
         dL_derr = tl.where(valid, scale_L * w_p / W_sum, 0.0)
         ratio_term = tl.where(W_raw > 1e-5, L_ratio, 0.0)
         dL_dwp = tl.where(valid, scale_L * (err - ratio_term) / W_sum, 0.0)
@@ -1131,7 +1131,7 @@ class TritonAlignMVEvaluator:
             self.tgt, self.tx, self.ty, self.tz, self.fx, self.fy, self.cx, self.cy,
             self.hb, self.wb, self.ntot, self.ii, self.jj,
             s, b, gx, gy, self._loss_buf, self._grad_buf,
-            self.P, self.N, C_tgt=self.C_tgt, Ht=self.Ht, Wt=self.Wt,
+            1.0 / float(max(1, self.P)), self.N, C_tgt=self.C_tgt, Ht=self.Ht, Wt=self.Wt,
             scale_tx=self.scale_tx, scale_ty=self.scale_ty,
             USE_CONF=self.use_conf, EXP_COMP=self.exp_comp,
             PARAM_MODE=self.param_mode_id, COMPUTE_GRAD=False,
@@ -1150,7 +1150,7 @@ class TritonAlignMVEvaluator:
             self.tgt, self.tx, self.ty, self.tz, self.fx, self.fy, self.cx, self.cy,
             self.hb, self.wb, self.ntot, self.ii, self.jj,
             s, b, gx, gy, self._loss_buf, self._grad_buf,
-            self.P, self.N, C_tgt=self.C_tgt, Ht=self.Ht, Wt=self.Wt,
+            1.0 / float(max(1, self.P)), self.N, C_tgt=self.C_tgt, Ht=self.Ht, Wt=self.Wt,
             scale_tx=self.scale_tx, scale_ty=self.scale_ty,
             USE_CONF=self.use_conf, EXP_COMP=self.exp_comp,
             PARAM_MODE=self.param_mode_id, COMPUTE_GRAD=True,
