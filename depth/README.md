@@ -41,3 +41,19 @@ python -m depth.run_depth_5fps \
 - **Storage:** `--format ffv1` (default) exports lossless **FFV1 v3 `gray16le` MP4** (`-level 3 -g 1 -coder 0 -context 0 -slices 4 +faststart`, `uint16` mm); `--format png16` exports 16-bit PNGs; `--format hevc12` is kept as the legacy 12-bit HEVC fallback.
 - **`fuse_passes=2` (Optional Exact Mode):** Adds a 2nd cross-view CUDA fusion pass (`-0.15%` delta vs unoptimized baseline, tighter multi-view `r4r` consistency).
 - **Streaming Chunking:** `annotate_clip_5fps_v4_turbo()` streams arbitrary-length episodes in `50`-step (`10s`) chunks so VRAM stays under `18 GB` on any H200 / H100 / B300 GPU.
+
+### 4. Pack & Atomically Upload Lossless LeRobot v3 Depth Chunks to Hugging Face Hub
+
+Use `depth.pack_lerobot_depth` to losslessly concatenate per-episode FFV1 v3 MP4s into `~200 MB` LeRobot v3 chunk MP4s (`-c copy -movflags +faststart`), verify frame counts and early `moov`, upload all video chunks via HF Hub 2.x Xet `pipelined_upload`, verify remote byte sizes, and atomically commit `meta/info.json` + `meta/episodes/**/*.parquet`:
+
+```bash
+python -m depth.pack_lerobot_depth \
+  --outputs-dir outputs/my_dataset \
+  --stage-dir stage/my_dataset \
+  --repo <org>/<dataset> \
+  --ds-prefix datasets/<name> \
+  --workers 16
+```
+
+- **Pagination & Multi-Chunk Safe (`depth/lerobot_hf_io.py`):** Enumerates `meta/episodes/**/*.parquet` via paginated `HfApi.list_repo_tree` (handling >1,000 parquet files) and preserves `chunk-XXX/file-YYY.parquet` relative paths so multi-chunk files never collide in local cache.
+- **Native Depth Guard:** Automatically skips datasets that already contain native sensor depth features unless `--overwrite-existing-depth` is explicitly passed.
