@@ -20,7 +20,8 @@ import json
 import os
 import subprocess
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import av
@@ -234,6 +235,26 @@ def fuse_multicam_frame(depths: list[np.ndarray], Ks: list[np.ndarray], Ts: list
     return fused
 
 
+@lru_cache(maxsize=4)
+def _load_ep_meta_index(repo: str, dataset: str) -> tuple[dict[int, tuple[int, int]], str]:
+    ep_meta_path = hf_hub_download(repo, f"datasets/{dataset}/meta/episodes/chunk-000/file-000.parquet", repo_type="dataset")
+    etbl = pq.read_table(ep_meta_path, columns=["episode_index", "data/chunk_index", "data/file_index"])
+    eidx = etbl["episode_index"].to_numpy()
+    dc = etbl["data/chunk_index"].to_numpy()
+    df = etbl["data/file_index"].to_numpy()
+    return {int(e): (int(c), int(f)) for e, c, f in zip(eidx, dc, df)}, ep_meta_path
+
+
+@lru_cache(maxsize=2)
+def _load_data_parquet(repo: str, dataset: str, dc: int, df: int, cols_key: tuple[str, ...]):
+    pfile = hf_hub_download(repo, f"datasets/{dataset}/data/chunk-{dc:03d}/file-{df:03d}.parquet", repo_type="dataset")
+    pf = pq.ParquetFile(pfile)
+    avail = set(pf.schema_arrow.names)
+    if not all(c in avail for c in cols_key):
+        return None
+    return pq.read_table(pfile, columns=list(cols_key))
+
+
 def process_episode(ep_dir: str, dry_run: bool = False) -> dict:
     done_marker = os.path.join(ep_dir, "_FUSED_DONE.json")
     if os.path.isfile(done_marker):
@@ -259,24 +280,16 @@ def process_episode(ep_dir: str, dry_run: bool = False) -> dict:
         return {"status": "skip_missing_mp4", "ep_dir": ep_dir}
 
     t0 = time.time()
-    ep_meta_path = hf_hub_download(repo, f"datasets/{dataset}/meta/episodes/chunk-000/file-000.parquet", repo_type="dataset")
-    etbl = pq.read_table(ep_meta_path, columns=["episode_index", "data/chunk_index", "data/file_index"])
-    erows = np.where(etbl["episode_index"].to_numpy() == ep_idx)[0]
-    if len(erows) == 0:
+    ep_map, _ = _load_ep_meta_index(repo, dataset)
+    if ep_idx not in ep_map:
         return {"status": "skip_ep_not_found", "ep_dir": ep_dir}
-    erow = int(erows[0])
-    dc = int(etbl["data/chunk_index"][erow].as_py())
-    df = int(etbl["data/file_index"][erow].as_py())
-    pfile = hf_hub_download(repo, f"datasets/{dataset}/data/chunk-{dc:03d}/file-{df:03d}.parquet", repo_type="dataset")
-    pf = pq.ParquetFile(pfile)
-    avail = set(pf.schema_arrow.names)
+    dc, df = ep_map[ep_idx]
     pose_cols = [f"observation.camera.{c}.pose" for c in cam_names]
     k_cols = [f"observation.camera.{c}.intrinsics" for c in cam_names]
-    if not all(c in avail for c in pose_cols + k_cols):
+    tbl = _load_data_parquet(repo, dataset, dc, df, tuple(["episode_index"] + pose_cols + k_cols))
+    if tbl is None:
         json.dump({"status": "skip_no_poses"}, open(done_marker, "w"))
         return {"status": "skip_no_poses", "ep_dir": ep_dir}
-
-    tbl = pq.read_table(pfile, columns=["episode_index"] + pose_cols + k_cols)
     idxs = np.where(tbl["episode_index"].to_numpy() == ep_idx)[0]
     if len(idxs) < 3:
         return {"status": "skip_short", "ep_dir": ep_dir}
@@ -350,13 +363,8 @@ def main() -> None:
     counts = {}
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
-        futs = [ex.submit(process_episode, ep, args.dry_run) for ep in my_eps]
-        for idx, f in enumerate(as_completed(futs), 1):
-            try:
-                r = f.result()
-                st = r.get("status", "ok")
-            except Exception as e:
-                st = f"err:{type(e).__name__}"
+        for idx, r in enumerate(ex.map(process_episode, my_eps, [args.dry_run] * len(my_eps), chunksize=4), 1):
+            st = r.get("status", "ok") if isinstance(r, dict) else "ok"
             counts[st] = counts.get(st, 0) + 1
             if idx % 200 == 0 or idx == len(my_eps):
                 print(f"[part {args.part}] {idx}/{len(my_eps)} ({time.time()-t0:.1f}s) counts={counts}", flush=True)
