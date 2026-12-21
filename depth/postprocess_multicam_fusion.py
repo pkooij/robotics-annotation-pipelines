@@ -88,11 +88,11 @@ def parse_K(val, H: int, W: int) -> np.ndarray:
 
 def covis_med_mm(depths: list[np.ndarray], Ks: list[np.ndarray], Ts: list[np.ndarray]) -> float:
     n_c = len(depths)
-    H, W = depths[0].shape
-    step = max(2, H // 90)
     errs = []
-    ys, xs = np.mgrid[0:H:step, 0:W:step]
     for i in range(n_c):
+        Hi, Wi = depths[i].shape
+        step = max(2, Hi // 90)
+        ys, xs = np.mgrid[0:Hi:step, 0:Wi:step]
         z = depths[i][ys, xs]
         m = (z > 0.06) & (z < 2.8) & np.isfinite(z)
         if m.sum() < 15:
@@ -104,6 +104,7 @@ def covis_med_mm(depths: list[np.ndarray], Ks: list[np.ndarray], Ts: list[np.nda
         for j in range(n_c):
             if i == j:
                 continue
+            Hj, Wj = depths[j].shape
             T_w2j = np.linalg.inv(Ts[j])
             pts_j = (pts_w @ T_w2j[:3, :3].T) + T_w2j[:3, 3]
             zj = pts_j[:, 2]
@@ -112,7 +113,7 @@ def covis_med_mm(depths: list[np.ndarray], Ks: list[np.ndarray], Ts: list[np.nda
             Kj = Ks[j]
             u = np.round(Kj[0, 0] * pts_j[:, 0] / zj + Kj[0, 2]).astype(int)
             v = np.round(Kj[1, 1] * pts_j[:, 1] / zj + Kj[1, 2]).astype(int)
-            inb = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+            inb = (u >= 0) & (u < Wj) & (v >= 0) & (v < Hj)
             u, v, zj = u[inb], v[inb], zj[inb]
             z_obs = depths[j][v, u]
             val = (z_obs > 0.06) & (z_obs < 2.8)
@@ -131,9 +132,11 @@ def refine_multicam(
 ) -> tuple[list[float], list[float], list[np.ndarray]]:
     n_f = len(depths_list)
     n_c = len(Ks)
-    H, W = depths_list[0][0].shape
-    step = max(8, H // 22)
-    ys, xs = np.mgrid[0:H:step, 0:W:step]
+    grids = []
+    for c in range(n_c):
+        Hc, Wc = depths_list[0][c].shape
+        st = max(8, Hc // 22)
+        grids.append(np.mgrid[0:Hc:st, 0:Wc:st])
     delta = 0.02
 
     # 8 params per non-anchor camera: [s, b, rx, ry, rz, tx, ty, tz]
@@ -152,6 +155,7 @@ def refine_multicam(
             Ts = [Ts_list[fi][c] @ dT[c] for c in range(n_c)]
             T_invs = [np.linalg.inv(T) for T in Ts]
             for i in range(n_c):
+                ys, xs = grids[i]
                 z = ds[i][ys, xs]
                 m = (z > 0.06) & (z < 2.8)
                 if m.sum() < 10:
@@ -163,6 +167,7 @@ def refine_multicam(
                 for j in range(n_c):
                     if i == j:
                         continue
+                    Hj, Wj = ds[j].shape
                     pts_j = (pts_w @ T_invs[j][:3, :3].T) + T_invs[j][:3, 3]
                     zj = pts_j[:, 2]
                     ok = zj > 0.06
@@ -170,7 +175,7 @@ def refine_multicam(
                     Kj = Ks[j]
                     u = np.round(Kj[0, 0] * pts_j[:, 0] / zj + Kj[0, 2]).astype(int)
                     v = np.round(Kj[1, 1] * pts_j[:, 1] / zj + Kj[1, 2]).astype(int)
-                    inb = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+                    inb = (u >= 0) & (u < Wj) & (v >= 0) & (v < Hj)
                     u, v, zj = u[inb], v[inb], zj[inb]
                     z_obs = ds[j][v, u]
                     val = (z_obs > 0.06) & (z_obs < 2.8)
@@ -202,36 +207,39 @@ def refine_multicam(
 
 def fuse_multicam_frame(depths: list[np.ndarray], Ks: list[np.ndarray], Ts: list[np.ndarray]) -> list[np.ndarray]:
     n_c = len(depths)
-    H, W = depths[0].shape
-    ys, xs = np.mgrid[0:H, 0:W]
-    T_invs = [np.linalg.inv(T) for T in Ts]
+    T_invs = [np.linalg.inv(T).astype(np.float32) for T in Ts]
+    Ts32 = [T.astype(np.float32) for T in Ts]
+    Ks32 = [K.astype(np.float32) for K in Ks]
     fused = []
     for i in range(n_c):
-        zi = depths[i]
+        zi = depths[i].astype(np.float32, copy=False)
+        Hi, Wi = zi.shape
+        ys, xs = np.mgrid[0:Hi, 0:Wi].astype(np.float32)
         m = (zi > 0.06) & (zi < 2.8) & np.isfinite(zi)
-        acc_z = zi.astype(np.float64).copy()
-        acc_w = np.where(m, 1.0, 0.0)
-        Ki = Ks[i]
+        acc_z = zi.copy()
+        acc_w = np.where(m, np.float32(1.0), np.float32(0.0))
+        Ki = Ks32[i]
         pts_c = np.stack([(xs - Ki[0, 2]) * zi / Ki[0, 0], (ys - Ki[1, 2]) * zi / Ki[1, 1], zi], axis=-1)
-        pts_w = (pts_c @ Ts[i][:3, :3].T) + Ts[i][:3, 3]
+        pts_w = (pts_c @ Ts32[i][:3, :3].T) + Ts32[i][:3, 3]
         for j in range(n_c):
             if i == j:
                 continue
+            Hj, Wj = depths[j].shape
             pts_j = (pts_w @ T_invs[j][:3, :3].T) + T_invs[j][:3, 3]
             zj = pts_j[:, :, 2]
-            Kj = Ks[j]
-            u = np.round(Kj[0, 0] * pts_j[:, :, 0] / np.maximum(zj, 1e-4) + Kj[0, 2]).astype(int)
-            v = np.round(Kj[1, 1] * pts_j[:, :, 1] / np.maximum(zj, 1e-4) + Kj[1, 2]).astype(int)
-            inb = m & (zj > 0.06) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+            Kj = Ks32[j]
+            u = np.round(Kj[0, 0] * pts_j[:, :, 0] / np.maximum(zj, np.float32(1e-4)) + Kj[0, 2]).astype(np.int32)
+            v = np.round(Kj[1, 1] * pts_j[:, :, 1] / np.maximum(zj, np.float32(1e-4)) + Kj[1, 2]).astype(np.int32)
+            inb = m & (zj > 0.06) & (u >= 0) & (u < Wj) & (v >= 0) & (v < Hj)
             z_obs = np.zeros_like(zi)
             z_obs[inb] = depths[j][v[inb], u[inb]]
             diff = np.abs(zj - z_obs)
             agree = inb & (z_obs > 0.06) & (z_obs < 2.8) & (diff < 0.06)
-            w = np.where(agree, np.exp(-diff / 0.025) * 0.9, 0.0)
+            w = np.where(agree, np.exp(-diff / np.float32(0.025)) * np.float32(0.9), np.float32(0.0))
             z_corr = zi + (z_obs - zj)
-            acc_z += w * np.where(agree, z_corr, 0.0)
+            acc_z += w * np.where(agree, z_corr, np.float32(0.0))
             acc_w += w
-        fused.append(np.where(acc_w > 0, acc_z / np.maximum(acc_w, 1e-6), zi).astype(np.float32))
+        fused.append(np.where(acc_w > 0, acc_z / np.maximum(acc_w, np.float32(1e-6)), zi).astype(np.float32))
     return fused
 
 
@@ -296,8 +304,7 @@ def process_episode(ep_dir: str, dry_run: bool = False) -> dict:
 
     D = [decode_ffv1_depth(p) for p in mp4s]
     T_d = min(d.shape[0] for d in D)
-    H, W = D[0].shape[1], D[0].shape[2]
-    Ks = [parse_K(tbl[k_cols[c]][int(idxs[0])].as_py(), H, W) for c in range(len(cam_names))]
+    Ks = [parse_K(tbl[k_cols[c]][int(idxs[0])].as_py(), D[c].shape[1], D[c].shape[2]) for c in range(len(cam_names))]
 
     pick_d = np.linspace(0, T_d - 1, min(5, T_d), dtype=int)
     pick_p = np.linspace(0, len(idxs) - 1, len(pick_d), dtype=int)
@@ -319,7 +326,7 @@ def process_episode(ep_dir: str, dry_run: bool = False) -> dict:
     if accepted and not dry_run:
         # Apply to all T_d frames and re-encode FFV1
         all_p = np.linspace(0, len(idxs) - 1, T_d, dtype=int)
-        fused_seq = [np.empty((T_d, H, W), dtype=np.float32) for _ in cam_names]
+        fused_seq = [np.empty((T_d, D[c].shape[1], D[c].shape[2]), dtype=np.float32) for c in range(len(cam_names))]
         for t in range(T_d):
             Ts_t = [
                 pose7_to_mat(np.array(tbl[pose_cols[c]][int(idxs[all_p[t]])].as_py(), dtype=np.float64)) @ dT[c]
@@ -347,6 +354,13 @@ def process_episode(ep_dir: str, dry_run: bool = False) -> dict:
     return rec
 
 
+def _safe_process(ep_dir: str, dry_run: bool) -> dict:
+    try:
+        return process_episode(ep_dir, dry_run)
+    except Exception as e:
+        return {"status": f"err:{type(e).__name__}", "ep_dir": ep_dir, "msg": str(e)[:120]}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--outputs-root", required=True, help="Root dir containing <org__repo>/<dataset>/ep_*")
@@ -363,7 +377,7 @@ def main() -> None:
     counts = {}
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
-        for idx, r in enumerate(ex.map(process_episode, my_eps, [args.dry_run] * len(my_eps), chunksize=4), 1):
+        for idx, r in enumerate(ex.map(_safe_process, my_eps, [args.dry_run] * len(my_eps), chunksize=4), 1):
             st = r.get("status", "ok") if isinstance(r, dict) else "ok"
             counts[st] = counts.get(st, 0) + 1
             if idx % 200 == 0 or idx == len(my_eps):
